@@ -35,6 +35,8 @@ const App = {
       }
     } catch (e) {}
 
+    const publicConfigPromise = API.getPublicConfig().catch(() => ({}));
+
     const savedUser = localStorage.getItem('pv_user');
     if (savedUser) {
       try { this.currentUser = JSON.parse(savedUser); } catch(e) { localStorage.removeItem('pv_user'); }
@@ -63,9 +65,7 @@ const App = {
       setTimeout(() => this.toast(ssoError, 'error'), 300);
     }
     
-    try {
-      this.publicConfig = await API.getPublicConfig();
-    } catch(e) { this.publicConfig = {}; }
+    this.publicConfig = (await publicConfigPromise) || {};
     this.applyFeatureToggles();
     if (!localStorage.getItem('gv_theme') && this.publicConfig && this.publicConfig.default_theme) {
       document.documentElement.setAttribute('data-theme', this.publicConfig.default_theme);
@@ -114,8 +114,7 @@ const App = {
       document.body.classList.add('sidebar-collapsed');
     }
 
-    await this.loadCache();
-    await this.loadViewMode();
+    await Promise.all([this.loadCache(), this.loadViewMode()]);
     this.renderSidebarCategories();
     this.renderSidebarCollections();
     this.checkUpdates();
@@ -494,19 +493,15 @@ const App = {
 
   async loadCache() {
     try {
-      const [cats, tags, mats] = await Promise.all([
-        API.getCategories(), API.getTags(), API.getMaterials()
+      // Only try to fetch users if logged in; they may lack permission, so ignore failures
+      const usersPromise = this.currentUser ? API.getUsers().catch(() => null) : Promise.resolve(null);
+      const [cats, tags, mats, users] = await Promise.all([
+        API.getCategories(), API.getTags(), API.getMaterials(), usersPromise
       ]);
       this.cache.categories = cats || [];
       this.cache.tags = tags || [];
       this.cache.materials = mats || [];
-      
-      // Only try to fetch users if logged in
-      if (this.currentUser) {
-        try {
-          this.cache.users = await API.getUsers();
-        } catch(e) { /* user might not have permissions, just ignore */ }
-      }
+      if (users) this.cache.users = users;
     } catch (e) { console.error('Cache load failed:', e); }
   },
 
@@ -2385,8 +2380,10 @@ const App = {
     if (typeof Viewer !== 'undefined') Viewer.cleanup();
     this.el.innerHTML = '<div style="padding:40px;text-align:center"><div class="skeleton" style="width:200px;height:30px;margin:0 auto 20px"></div><div class="skeleton" style="width:100%;height:200px"></div></div>';
     try {
-      const model = await API.getModel(id);
-      const config = await API.getSystemSettings().catch(() => ({}));
+      const [model, config] = await Promise.all([
+        API.getModel(id),
+        API.getSystemSettings().catch(() => ({}))
+      ]);
       let printers = [];
       try { if (config.printers) printers = JSON.parse(config.printers); } catch(e){}
       const hasPrinters = printers.length > 0;
