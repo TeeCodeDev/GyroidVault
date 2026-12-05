@@ -2400,7 +2400,7 @@ const App = {
         cadFiles[0];
 
       if (previewCadFile && typeof Viewer !== 'undefined') {
-        const stlUrl = `${previewCadFile.url || '/uploads/'+previewCadFile.filename}?t=${Date.now()}`;
+        const stlUrl = previewCadFile.url || '/uploads/'+previewCadFile.filename;
         setTimeout(async () => {
           const v = Viewer.create(`stl-viewer-${model.id}`, stlUrl, previewCadFile.file_type, {
             modelId: model.id,
