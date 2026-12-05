@@ -28,6 +28,7 @@ const { getSettingBool } = require('./utils/modelHelpers');
 
 // Background Services
 const { startBackgroundServices, stopBackgroundServices } = require('./services/backgroundTasks');
+const { meshPreviewMiddleware } = require('./services/meshPreview');
 
 // Modular Routers
 const authRoutes = require('./routes/auth');
@@ -197,9 +198,9 @@ function guardPrivateStaticFiles(baseDir, isLibrary) {
   };
 }
 
-app.use('/uploads', guardPrivateStaticFiles(UPLOADS_DIR, false), express.static(UPLOADS_DIR));
+app.use('/uploads', guardPrivateStaticFiles(UPLOADS_DIR, false), meshPreviewMiddleware(UPLOADS_DIR), express.static(UPLOADS_DIR));
 if (fs.existsSync(LIBRARY_PATH)) {
-  app.use('/library-files', guardPrivateStaticFiles(LIBRARY_PATH, true), express.static(LIBRARY_PATH));
+  app.use('/library-files', guardPrivateStaticFiles(LIBRARY_PATH, true), meshPreviewMiddleware(LIBRARY_PATH), express.static(LIBRARY_PATH));
 }
 
 // ─── Route Mounting ────────────────────────────────────────────────────────

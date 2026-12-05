@@ -1,5 +1,10 @@
 /* ─── 3D STL Viewer ───────────────────────────────────────────────────── */
 const Viewer = {
+  meshPreviewUrl(url) {
+    if (!/\.stl(\?|$)/i.test(url) || /[?&]preview=1\b/.test(url)) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'preview=1';
+  },
+
   activeViewers: [],
 
   cleanup() {
@@ -652,7 +657,7 @@ const Viewer = {
         const l = new lClass();
 
         l.load(
-          url,
+          is3D3MF ? url : Viewer.meshPreviewUrl(url),
           (object) => {
             const rawSize = new THREE.Vector3();
             if (is3D3MF) {
@@ -1089,7 +1094,7 @@ const Viewer = {
         const loaderClass = is3MF ? (THREE.ThreeMFLoader || THREE['3MFLoader'] || THREE.MFLoader) : THREE.STLLoader;
         if (!loaderClass) continue;
         const loader = new loaderClass();
-        const object = await new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
+        const object = await new Promise((resolve, reject) => loader.load(is3MF ? url : Viewer.meshPreviewUrl(url), resolve, undefined, reject));
         
         // Remove previous objects
         while(scene.children.length > 0){ 
