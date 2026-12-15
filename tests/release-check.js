@@ -480,6 +480,43 @@ async function runStaticAndUiChecks() {
     assert(styleCss.includes('html[data-theme="light"] .sidebar-nav-item.active'), 'Expected light theme sidebar active item override');
     assert(styleCss.includes('.viewer-pill select'), 'Expected viewer-pill select styling');
   });
+
+  await check('Edit Model form submit keeps custom_meta when the form has no custom metadata fields', async () => {
+    const origFormData = sandbox.FormData;
+    const origUpdateModel = API.updateModel;
+    const origHelpers = { toast: App.toast, closeModal: App.closeModal, renderModelDetail: App.renderModelDetail };
+    // Minimal FormData stand-in reading from a fake form element
+    sandbox.FormData = class {
+      constructor(form) { this.form = form; }
+      get(k) { return k in this.form._values ? this.form._values[k] : null; }
+      getAll(k) { return this.form._multi[k] || []; }
+      has(k) { return k in this.form._values; }
+    };
+    const fakeForm = (withMetaContainer) => ({
+      _values: { name: 'Benchy', description: 'Edited', print_tips: '', source_url: '', category_id: '' },
+      _multi: withMetaContainer ? { 'meta_keys[]': ['Designer'], 'meta_values[]': ['Fred'] } : {},
+      querySelectorAll: () => [],
+      querySelector: (sel) => (withMetaContainer && sel === '#custom-meta-container') ? {} : null
+    });
+    let sent = null;
+    API.updateModel = async (id, data) => { sent = data; return {}; };
+    App.toast = () => {};
+    App.closeModal = () => {};
+    App.renderModelDetail = () => {};
+    try {
+      await App.handleModelSubmit({ preventDefault: () => {}, target: fakeForm(false) }, 1);
+      assert(sent, 'Expected API.updateModel to be called');
+      assert(!('custom_meta' in sent), `custom_meta must not be sent when the form has no metadata fields (would wipe it), got ${JSON.stringify(sent.custom_meta)}`);
+
+      sent = null;
+      await App.handleModelSubmit({ preventDefault: () => {}, target: fakeForm(true) }, 1);
+      assert(sent && sent.custom_meta && sent.custom_meta.Designer === 'Fred', `Expected custom_meta from metadata fields, got ${JSON.stringify(sent && sent.custom_meta)}`);
+    } finally {
+      sandbox.FormData = origFormData;
+      API.updateModel = origUpdateModel;
+      Object.assign(App, origHelpers);
+    }
+  });
 }
 
 // ─── 2. END-TO-END API, FUNCTIONAL & SECURITY TESTS ─────────────────────────
