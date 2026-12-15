@@ -1154,6 +1154,90 @@ async function runE2ETests() {
       assert(remainingArchiveEntries.length === 0, `Expected 0 virtual archive entries after disabling scan_zip_archives, got ${remainingArchiveEntries.length} (Issue #78)`);
     });
 
+    await check('Folder view move/delete/tag/category only affect the selected folder, not siblings with the same name prefix (Issue #98 guard)', async () => {
+      const root = path.join(tmpLibDir, 'Prefix Guard');
+      const stl = 'solid p\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 5 0 0\nvertex 0 5 0\nendloop\nendfacet\nendsolid p\n';
+      const names = ['Horse', 'Horse Fred', 'Dog', 'Dog House', 'Bird', 'Bird Nest', 'Cat', 'Cat Tree', 'Bolt_1', 'BoltX1'];
+      for (const n of names) {
+        fs.mkdirSync(path.join(root, n), { recursive: true });
+        fs.writeFileSync(path.join(root, n, 'part.stl'), stl, 'utf8');
+      }
+      fs.mkdirSync(path.join(root, 'Target'), { recursive: true });
+
+      const startScan = await apiReq('/api/library/scan', { method: 'POST', session: adminSession });
+      assert(startScan.status === 200, `Scan start failed (${startScan.status})`);
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        const st = await apiReq('/api/library/scan/status', { session: adminSession });
+        if (st.status === 200 && !st.data.isScanning) break;
+      }
+
+      // Look up a model of this test by folder name (other tests may use similar names)
+      const findModel = async (name) => {
+        const res = await apiReq(`/api/models?search=${encodeURIComponent(name)}&limit=100`, { session: adminSession });
+        for (const m of (res.data.models || []).filter(x => x.name === name)) {
+          const detail = await apiReq(`/api/models/${m.id}`, { session: adminSession });
+          if ((detail.data.library_path || '').startsWith(root + path.sep)) return detail.data;
+        }
+        return null;
+      };
+      const tagNames = m => (m?.tags || []).map(t => t.name);
+      const rel = p => p ? path.relative(root, p) : p;
+
+      // 1. Tag "Horse Fred", then move "Horse" -> "Target"
+      const tagFred = await apiReq('/api/browse/bulk-tag', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Horse Fred'], tags: ['NEW:issue98-fred'] } });
+      assert(tagFred.status === 200, `bulk-tag failed (${tagFred.status})`);
+      const fredBefore = await findModel('Horse Fred');
+      assert(fredBefore, 'Scanner did not index "Horse Fred"');
+
+      const move = await apiReq('/api/browse/move', { method: 'POST', session: adminSession, body: { source: 'Prefix Guard/Horse', target: 'Prefix Guard/Target' } });
+      assert(move.status === 200, `move failed (${move.status})`);
+
+      const horse = await findModel('Horse');
+      assert(rel(horse?.library_path) === path.join('Target', 'Horse'), `Expected moved model path Target/Horse, got ${rel(horse?.library_path)}`);
+      assert(rel(horse?.files?.[0]?.library_path) === path.join('Target', 'Horse', 'part.stl'), `Expected moved file path Target/Horse/part.stl, got ${rel(horse?.files?.[0]?.library_path)}`);
+
+      const fredAfterMove = await findModel('Horse Fred');
+      assert(rel(fredAfterMove?.library_path) === 'Horse Fred', `Sibling "Horse Fred" model path changed by move: ${rel(fredAfterMove?.library_path)} (Issue #98)`);
+      assert(rel(fredAfterMove?.files?.[0]?.library_path) === path.join('Horse Fred', 'part.stl'), `Sibling "Horse Fred" file path changed by move: ${rel(fredAfterMove?.files?.[0]?.library_path)} (Issue #98)`);
+
+      // 2. Library sync must keep the sibling and its metadata
+      const sync = await apiReq('/api/library/sync', { method: 'POST', session: adminSession });
+      assert(sync.status === 200, `sync failed (${sync.status})`);
+      const fredAfterSync = await findModel('Horse Fred');
+      assert(fredAfterSync && fredAfterSync.id === fredBefore.id, `"Horse Fred" was removed by library sync after moving "Horse" (Issue #98)`);
+      assert(tagNames(fredAfterSync).includes('issue98-fred'), `"Horse Fred" lost its tag after move + sync (Issue #98)`);
+
+      // 3. bulk-delete "Dog" must not delete "Dog House"
+      const del = await apiReq('/api/browse/bulk-delete', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Dog'] } });
+      assert(del.status === 200, `bulk-delete failed (${del.status})`);
+      assert(!(await findModel('Dog')), 'Expected "Dog" to be removed by bulk-delete');
+      assert(await findModel('Dog House'), 'Sibling "Dog House" was removed by bulk-delete of "Dog" (Issue #98)');
+
+      // 4. bulk-tag "Bird" must not tag "Bird Nest"
+      await apiReq('/api/browse/bulk-tag', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Bird'], tags: ['NEW:issue98-bird'] } });
+      assert(tagNames(await findModel('Bird')).includes('issue98-bird'), 'Expected "Bird" to get the tag');
+      assert(!tagNames(await findModel('Bird Nest')).includes('issue98-bird'), 'Sibling "Bird Nest" was tagged by bulk-tag of "Bird" (Issue #98)');
+
+      // 5. bulk-category "Cat" must not change "Cat Tree"
+      const cat = await apiReq('/api/categories', { method: 'POST', session: adminSession, body: { name: 'Issue98 Cat', color: '#22c55e' } });
+      assert(cat.data?.id, `Category creation failed (${cat.status})`);
+      await apiReq('/api/browse/bulk-category', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Cat'], category_id: cat.data.id } });
+      assert((await findModel('Cat'))?.category_id === cat.data.id, 'Expected "Cat" to get the category');
+      assert((await findModel('Cat Tree'))?.category_id !== cat.data.id, 'Sibling "Cat Tree" got the category of "Cat" (Issue #98)');
+
+      // 6. bulk-move: "_" is no wildcard ("Bolt_1" vs "BoltX1"), a missing source is skipped
+      const bulkMove = await apiReq('/api/browse/bulk-move', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Bolt_1', 'Prefix Guard/Does Not Exist'], target: 'Prefix Guard/Target' } });
+      assert(bulkMove.status === 200, `bulk-move failed (${bulkMove.status})`);
+      assert(rel((await findModel('Bolt_1'))?.library_path) === path.join('Target', 'Bolt_1'), 'Expected "Bolt_1" to be moved to Target');
+      assert(rel((await findModel('BoltX1'))?.library_path) === 'BoltX1', 'Sibling "BoltX1" was changed by bulk-move of "Bolt_1" (Issue #98)');
+
+      // Cleanup so later tests see the same model list as before
+      const cleanup = await apiReq('/api/browse/bulk-delete', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard'] } });
+      assert(cleanup.status === 200, `Cleanup bulk-delete failed (${cleanup.status})`);
+      assert(!(await findModel('Horse Fred')), 'Expected all "Prefix Guard" models to be removed by cleanup');
+    });
+
     await check('Scan Method: Folder Mode (with root file grouping) vs. File Mode (companion pairing & re-scan) (Issue #5 guard)', async () => {
       const runScanAndWait = async () => {
         const startScan = await apiReq('/api/library/scan', { method: 'POST', session: adminSession });
