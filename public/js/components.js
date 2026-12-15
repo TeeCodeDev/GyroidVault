@@ -25,6 +25,24 @@ const UI = {
     return '';
   },
 
+  // URL-safe file name for "Open in slicer" links. Slicers such as Bambu Studio use the
+  // last URL segment as project/file name without decoding it, so only characters that
+  // never need percent-encoding are kept: umlauts are transliterated, accents dropped,
+  // spaces and other characters become "_".
+  slicerFileName(name, ext) {
+    let stem = String(name || '').normalize('NFC').replace(/\.[^.]+$/, '');
+    stem = stem
+      .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue')
+      .replace(/Ä/g, 'Ae').replace(/Ö/g, 'Oe').replace(/Ü/g, 'Ue').replace(/ß/g, 'ss')
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^A-Za-z0-9._()-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[_.]+|[_.]+$/g, '')
+      .slice(0, 100)
+      .replace(/[_.]+$/, '');
+    return `${stem || 'model'}.${ext}`;
+  },
+
   // Gradient generator based on string hash
   gradient(str) {
     let h = 0;
@@ -678,12 +696,15 @@ const UI = {
       const isGcode = f.file_type === 'gcode' || f.file_type === 'bgcode';
       const canBePreview = is3D || isImage;
 
+      // Use the real (URL-safe) file name instead of a fixed "model.<ext>", slicers show it as project name
+      const downloadName = UI.slicerFileName(f.original_name || f.filename, f.file_type);
+      const bambuName = UI.slicerFileName(f.original_name || f.filename, '3mf');
       const slicerLinks = {
-        'orcaslicer': { name: 'OrcaSlicer', url: `orcaslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'elegooslicer': { name: 'Elegoo Slicer', url: `elegooslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'crealityprint': { name: 'Creality Print', url: `crealityprintlink://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'cura': { name: 'Ultimaker Cura', url: `cura://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'bambustudio': { name: 'Bambu Studio', url: `bambustudio://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/3mf/model.3mf')}` }
+        'orcaslicer': { name: 'OrcaSlicer', url: `orcaslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'elegooslicer': { name: 'Elegoo Slicer', url: `elegooslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'crealityprint': { name: 'Creality Print', url: `crealityprintlink://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'cura': { name: 'Ultimaker Cura', url: `cura://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'bambustudio': { name: 'Bambu Studio', url: `bambustudio://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/3mf/' + bambuName)}` }
       };
       const pref = App.currentUser?.preferred_slicer;
 

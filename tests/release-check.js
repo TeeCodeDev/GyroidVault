@@ -480,6 +480,37 @@ async function runStaticAndUiChecks() {
     assert(styleCss.includes('html[data-theme="light"] .sidebar-nav-item.active'), 'Expected light theme sidebar active item override');
     assert(styleCss.includes('.viewer-pill select'), 'Expected viewer-pill select styling');
   });
+
+  await check('Open-in-slicer links use the real file name (URL-safe) instead of "model.<ext>"', () => {
+    const cases = [
+      [['Zubehör Halter.stl', '3mf'], 'Zubehoer_Halter.3mf'],
+      [['Zubeho\u0308r.stl', '3mf'], 'Zubehoer.3mf'], // decomposed umlaut (NFD, e.g. from macOS)
+      [['XL (for AMS) Cherry blossoms - HueForge - 220x160mm.3mf', '3mf'], 'XL_(for_AMS)_Cherry_blossoms_-_HueForge_-_220x160mm.3mf'],
+      [['Café Größe.STL', 'stl'], 'Cafe_Groesse.stl'],
+      [['Benchy_v2.final.3mf', '3mf'], 'Benchy_v2.final.3mf'],
+      [['???.stl', 'stl'], 'model.stl'],
+      [['', '3mf'], 'model.3mf'],
+      [[null, 'stl'], 'model.stl']
+    ];
+    for (const [[name, ext], expected] of cases) {
+      const got = UI.slicerFileName(name, ext);
+      assert(got === expected, `slicerFileName(${JSON.stringify(name)}, "${ext}") expected "${expected}", got "${got}"`);
+    }
+    const long = UI.slicerFileName('a'.repeat(150) + '.stl', 'stl');
+    assert(long === 'a'.repeat(100) + '.stl', `Expected long names to be cut to 100 characters, got ${long.length - 4}`);
+
+    const savedUser = App.currentUser;
+    App.currentUser = { ...savedUser, preferred_slicer: 'bambustudio' };
+    try {
+      const model = { ...mockModel, files: [{ id: 42, model_id: 1, filename: 'abc123.stl', original_name: 'Zubehör Halter.stl', file_type: 'stl', file_size: 1000, url: '/uploads/abc123.stl' }] };
+      const html = UI.modelDetail(model, false);
+      assert(html.includes('bambustudio://open?file=') && html.includes('/api/files/42/3mf/Zubehoer_Halter.3mf'), 'Expected Bambu Studio link with real file name');
+      assert(html.includes('orcaslicer://open?file=') && html.includes('/api/files/42/download/Zubehoer_Halter.stl'), 'Expected OrcaSlicer link with real file name');
+      assert(!html.includes('/3mf/model.3mf') && !html.includes('/download/model.stl'), 'Slicer links must not use the generic "model.<ext>" name anymore');
+    } finally {
+      App.currentUser = savedUser;
+    }
+  });
 }
 
 // ─── 2. END-TO-END API, FUNCTIONAL & SECURITY TESTS ─────────────────────────
