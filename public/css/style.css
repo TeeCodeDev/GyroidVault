@@ -416,6 +416,9 @@ input,select,textarea{font-family:var(--font)}
 .sidebar-sub-item:hover{color:var(--text-primary);background:var(--bg-card-hover)}
 .sidebar-sub-item.active{color:var(--text-primary);background:rgba(255,255,255,0.06);font-weight:600}
 .sidebar-sub-item .dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+/* "Show all / Show less" toggle below the sidebar category list */
+.sidebar-show-more{background:none;border:none;width:100%;font-family:inherit;text-align:left;cursor:pointer;font-style:italic;padding-left:30px}
+.sidebar.collapsed .sidebar-show-more{display:none}
 
 /* Sidebar Footer & 3D Printers */
 .sidebar-footer{border-top:1px solid var(--border);padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg-secondary);flex-shrink:0}

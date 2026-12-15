@@ -276,12 +276,32 @@ const App = {
       return;
     }
     if (group) group.style.display = 'flex';
-    list.innerHTML = this.cache.categories.slice(0, 10).map(c => `
+    // Show the first SIDEBAR_CATEGORY_LIMIT categories; the rest can be expanded with "Show all".
+    // The expanded state is kept in localStorage.
+    const SIDEBAR_CATEGORY_LIMIT = 10;
+    const categories = this.cache.categories;
+    const expanded = localStorage.getItem('pv_sidebar_categories_expanded') === 'true';
+    const visible = expanded ? categories : categories.slice(0, SIDEBAR_CATEGORY_LIMIT);
+    let html = visible.map(c => `
       <a href="#/models?category=${c.id}" class="sidebar-sub-item" title="${c.name}">
         <span class="dot" style="background:${c.color || 'var(--accent-cyan)'}"></span>
         <span>${c.name}</span>
       </a>
     `).join('');
+    if (categories.length > SIDEBAR_CATEGORY_LIMIT) {
+      html += `
+        <button type="button" class="sidebar-sub-item sidebar-show-more" onclick="App.toggleSidebarCategories()" aria-expanded="${expanded}">
+          <span>${expanded ? 'Show less' : `Show all (${categories.length})`}</span>
+        </button>
+      `;
+    }
+    list.innerHTML = html;
+  },
+
+  toggleSidebarCategories() {
+    const expanded = localStorage.getItem('pv_sidebar_categories_expanded') === 'true';
+    localStorage.setItem('pv_sidebar_categories_expanded', String(!expanded));
+    this.renderSidebarCategories();
   },
 
   async renderSidebarCollections() {
