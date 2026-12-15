@@ -480,6 +480,48 @@ async function runStaticAndUiChecks() {
     assert(styleCss.includes('html[data-theme="light"] .sidebar-nav-item.active'), 'Expected light theme sidebar active item override');
     assert(styleCss.includes('.viewer-pill select'), 'Expected viewer-pill select styling');
   });
+
+  await check('Sidebar category list shows the first 10 categories with a "Show all" / "Show less" toggle', async () => {
+    const sidebarList = { innerHTML: '' };
+    const sidebarGroup = { style: {} };
+    const origGetElementById = sandbox.document.getElementById;
+    sandbox.document.getElementById = (id) => {
+      if (id === 'sidebar-categories-list') return sidebarList;
+      if (id === 'sidebar-categories-group') return sidebarGroup;
+      return origGetElementById(id);
+    };
+    const origCategories = App.cache.categories;
+    try {
+      const countLinks = () => (sidebarList.innerHTML.match(/href="#\/models\?category=/g) || []).length;
+      sandbox.localStorage.removeItem('pv_sidebar_categories_expanded');
+
+      // 10 or fewer categories: all shown, no toggle
+      App.cache.categories = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, name: `Cat ${i + 1}`, color: '#00d4ff' }));
+      App.renderSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links, got ${countLinks()}`);
+      assert(!sidebarList.innerHTML.includes('App.toggleSidebarCategories()'), 'Toggle must not render with 10 or fewer categories');
+
+      // More than 10: collapsed by default
+      App.cache.categories = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Cat ${i + 1}`, color: '#00d4ff' }));
+      App.renderSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links when collapsed, got ${countLinks()}`);
+      assert(sidebarList.innerHTML.includes('Show all (12)'), 'Expected "Show all (12)" toggle');
+
+      // Expand: all categories, state persisted
+      App.toggleSidebarCategories();
+      assert(countLinks() === 12, `Expected 12 category links when expanded, got ${countLinks()}`);
+      assert(sidebarList.innerHTML.includes('Show less'), 'Expected "Show less" toggle when expanded');
+      assert(sandbox.localStorage.getItem('pv_sidebar_categories_expanded') === 'true', 'Expected expanded state in localStorage');
+
+      // Collapse again
+      App.toggleSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links after collapsing, got ${countLinks()}`);
+    } finally {
+      sandbox.document.getElementById = origGetElementById;
+      App.cache.categories = origCategories;
+      sandbox.localStorage.removeItem('pv_sidebar_categories_expanded');
+    }
+  });
 }
 
 // ─── 2. END-TO-END API, FUNCTIONAL & SECURITY TESTS ─────────────────────────
