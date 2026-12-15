@@ -3074,22 +3074,26 @@ const App = {
       return parseInt(c.value);
     });
     
-    const metaKeys = form.getAll('meta_keys[]');
-    const metaValues = form.getAll('meta_values[]');
-    const customMeta = {};
-    for (let i = 0; i < metaKeys.length; i++) {
-      if (metaKeys[i].trim()) customMeta[metaKeys[i].trim()] = metaValues[i].trim();
-    }
-    
     const data = {
       name: form.get('name'),
       description: form.get('description'),
       print_tips: form.get('print_tips'),
       source_url: form.get('source_url'),
       category_id: form.get('category_id') || null,
-      custom_meta: customMeta,
       tags,
     };
+
+    // Only send custom_meta if the form actually has custom metadata fields.
+    // Otherwise an empty object would overwrite metadata set via the API on every edit.
+    if (e.target.querySelector('#custom-meta-container')) {
+      const metaKeys = form.getAll('meta_keys[]');
+      const metaValues = form.getAll('meta_values[]');
+      const customMeta = {};
+      for (let i = 0; i < metaKeys.length; i++) {
+        if (metaKeys[i].trim()) customMeta[metaKeys[i].trim()] = metaValues[i].trim();
+      }
+      data.custom_meta = customMeta;
+    }
     
     if (form.has('parent_folder')) {
       data.parent_folder = form.get('parent_folder');
