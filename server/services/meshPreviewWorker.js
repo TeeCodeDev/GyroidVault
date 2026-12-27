@@ -4,6 +4,7 @@ const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { parentPort, workerData } = require('worker_threads');
 const { isBinaryStl } = require('../utils/stlFormat');
+const { gcodeToolpath } = require('../utils/gcodeToolpath');
 
 function asciiToBinary(text) {
   let count = 0;
@@ -29,17 +30,20 @@ async function run() {
   const { src, dest } = workerData;
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
   const size = fs.statSync(src).size;
-  const binary = isBinaryStl(src, size);
 
   let source;
-  let triangles;
-  if (binary) {
+  let details;
+  if (/\.gcode$/i.test(src)) {
+    const { data, header } = gcodeToolpath(fs.readFileSync(src));
+    source = Readable.from([data]);
+    details = `${header.count} points, ${header.layers.length} layers`;
+  } else if (isBinaryStl(src, size)) {
     source = fs.createReadStream(src);
-    triangles = (size - 84) / 50;
+    details = `${(size - 84) / 50} triangles, binary`;
   } else {
     const converted = asciiToBinary(fs.readFileSync(src, 'latin1'));
     source = Readable.from([converted.data]);
-    triangles = converted.triangles;
+    details = `${converted.triangles} triangles, ascii`;
   }
 
   try {
@@ -49,7 +53,7 @@ async function run() {
     fs.rmSync(tmp, { force: true });
     throw err;
   }
-  parentPort.postMessage({ ascii: !binary, triangles, inputBytes: size, outputBytes: fs.statSync(dest).size });
+  parentPort.postMessage({ details, inputBytes: size, outputBytes: fs.statSync(dest).size });
 }
 
 run().catch(err => { throw err; });

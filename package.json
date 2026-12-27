@@ -4,7 +4,7 @@
   "description": "GyroidVault — Self-hosted 3D model management for 3D printing",
   "main": "server/index.js",
   "scripts": {
-    "test": "node tests/release-check.js",
+    "test": "node tests/gcode-toolpath.js && node tests/release-check.js",
     "lint": "eslint server tests scripts",
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",

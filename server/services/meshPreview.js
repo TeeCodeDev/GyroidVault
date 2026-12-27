@@ -10,8 +10,15 @@ const { isBinaryStl } = require('../utils/stlFormat');
 
 const CACHE_DIR = path.join(DATA_DIR, 'cache', 'mesh-preview');
 const MIN_SIZE = 1024 * 1024;
+const FORMATS = {
+  '.stl': { type: 'model/stl', minSize: MIN_SIZE },
+  '.gcode': { type: 'application/x-toolpath', minSize: 0 }
+};
 const pending = new Map();
 const failed = new Set();
+
+const formatOf = file => FORMATS[path.extname(file).toLowerCase()];
+const cacheName = (absPath, stat) => `${cacheKey(absPath, stat)}${path.extname(absPath).toLowerCase()}.gz`;
 
 function cacheKey(absPath, stat) {
   return crypto.createHash('sha1')
@@ -34,7 +41,7 @@ function buildPreview(src, dest) {
 
 async function getPreview(absPath, stat) {
   const key = cacheKey(absPath, stat);
-  const dest = path.join(CACHE_DIR, `${key}.stl.gz`);
+  const dest = path.join(CACHE_DIR, cacheName(absPath, stat));
   if (fs.existsSync(dest)) return { file: dest, key };
 
   if (!pending.has(key)) {
@@ -42,7 +49,7 @@ async function getPreview(absPath, stat) {
     const started = Date.now();
     const job = buildPreview(absPath, dest)
       .then(info => {
-        logger.info('MeshPreview', `${path.basename(absPath)}: ${info.inputBytes} -> ${info.outputBytes} bytes (${info.triangles} triangles, ${info.ascii ? 'ascii' : 'binary'}) in ${Date.now() - started} ms`);
+        logger.info('MeshPreview', `${path.basename(absPath)}: ${info.inputBytes} -> ${info.outputBytes} bytes (${info.details}) in ${Date.now() - started} ms`);
       })
       .finally(() => pending.delete(key));
     pending.set(key, job);
@@ -60,20 +67,22 @@ function resolveInside(root, reqPath) {
   return abs;
 }
 
-// Serves a gzipped binary STL in place of the original when the viewer asks
-// for ?preview=1. ASCII STLs are converted once and cached by path, size and
-// mtime, so the viewer downloads a fraction of the bytes and skips ASCII parsing.
+// Serves a gzipped binary STL, or the toolpath of a gcode file, in place of the
+// original when the viewer asks for ?preview=1. Files are converted once and
+// cached by path, size and mtime, so the viewer downloads a fraction of the
+// bytes and skips text parsing.
 function meshPreviewMiddleware(root) {
   return async (req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') return next();
-    if (req.query.preview !== '1' || !/\.stl$/i.test(req.path)) return next();
+    const format = formatOf(req.path);
+    if (req.query.preview !== '1' || !format) return next();
 
     const abs = resolveInside(root, req.path);
     if (!abs) return next();
 
     let stat;
     try { stat = fs.statSync(abs); } catch { return next(); }
-    if (!stat.isFile() || stat.size < MIN_SIZE) return next();
+    if (!stat.isFile() || stat.size < format.minSize) return next();
 
     try {
       const { file, key } = await getPreview(abs, stat);
@@ -81,7 +90,7 @@ function meshPreviewMiddleware(root) {
       res.setHeader('ETag', etag);
       res.setHeader('Cache-Control', 'no-cache');
       res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Content-Type', 'model/stl');
+      res.setHeader('Content-Type', format.type);
       if (req.headers['if-none-match'] === etag) return res.status(304).end();
 
       const acceptsGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
@@ -100,7 +109,7 @@ function meshPreviewMiddleware(root) {
   };
 }
 
-// Builds previews for ASCII STLs ahead of the first view (binary ones are
+// Builds previews for gcode and ASCII STLs ahead of the first view (binary ones are
 // cheap enough to build on demand) and drops cache entries whose source file
 // changed or disappeared.
 let warming = false;
@@ -109,30 +118,30 @@ async function warmMeshPreviews() {
   warming = true;
   try {
     const { all } = require('../database');
-    const rows = all("SELECT filename, library_path FROM files WHERE file_type = 'stl' AND file_size >= ? AND COALESCE(is_archive_entry, 0) = 0", [MIN_SIZE]);
+    const rows = all("SELECT filename, library_path FROM files WHERE (file_type = 'gcode' OR (file_type = 'stl' AND file_size >= ?)) AND COALESCE(is_archive_entry, 0) = 0", [MIN_SIZE]);
     const live = new Set();
     let built = 0;
     for (const row of rows) {
       const abs = row.library_path || path.join(UPLOADS_DIR, row.filename);
       let stat;
       try { stat = fs.statSync(abs); } catch { continue; }
-      if (!stat.isFile()) continue;
-      const key = cacheKey(abs, stat);
-      live.add(`${key}.stl.gz`);
-      if (failed.has(key) || fs.existsSync(path.join(CACHE_DIR, `${key}.stl.gz`))) continue;
+      if (!stat.isFile() || !formatOf(abs)) continue;
+      const name = cacheName(abs, stat);
+      live.add(name);
+      if (failed.has(name) || fs.existsSync(path.join(CACHE_DIR, name))) continue;
       try {
-        if (isBinaryStl(abs, stat.size)) continue;
+        if (/\.stl$/i.test(abs) && isBinaryStl(abs, stat.size)) continue;
         await getPreview(abs, stat);
         built++;
       } catch (err) {
-        failed.add(key);
+        failed.add(name);
         logger.warn('MeshPreview', `${path.basename(abs)}: ${err.message}`);
       }
     }
     let removed = 0;
     if (fs.existsSync(CACHE_DIR)) {
       for (const name of fs.readdirSync(CACHE_DIR)) {
-        if (name.endsWith('.stl.gz') && !live.has(name)) {
+        if (name.endsWith('.gz') && !live.has(name)) {
           fs.rmSync(path.join(CACHE_DIR, name), { force: true });
           removed++;
         }
