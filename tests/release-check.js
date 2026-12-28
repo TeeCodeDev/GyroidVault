@@ -336,6 +336,15 @@ async function runStaticAndUiChecks() {
     assert(viewerContent.includes("controls.autoRotate = false"), 'Expected autoRotate to be set to false on start in viewer.js (PR #89)');
   });
 
+  await check('Model detail has a viewer for the G-code preview buttons on models without an STL, 3MF or STEP file', () => {
+    const files = mockModel.files.filter(f => f.file_type === 'gcode');
+    for (const thumbnail_url of [null, '/uploads/thumb.png']) {
+      const html = UI.modelDetail({ ...mockModel, files, thumbnail_url }, true);
+      assert(html.includes('App.previewStl(1,'), 'Expected a G-code preview button');
+      assert(html.includes('id="stl-viewer-1"'), `Expected a viewer on the page with thumbnail ${thumbnail_url}`);
+    }
+  });
+
   await check('Card SVG quick actions, model detail collection badges & maintenance filters render correctly', async () => {
     // 1. UI.modelCard quick-actions and tooltips (Issue #82)
     const cardHtml = UI.modelCard(mockModel);
