@@ -817,6 +817,7 @@ async function runE2ETests() {
       const zip = new AdmZip();
       zip.addFile('nested_part.stl', Buffer.from(stlContent, 'utf8'));
       zip.addFile('docs/readme.txt', Buffer.from('Archive info', 'utf8'));
+      zip.addFile('plates/nested_plate.gcode', Buffer.from('G1 X0 Y0 Z0.2\nG1 X10 Y0 E1\n', 'utf8'));
       const zipBuf = zip.toBuffer();
 
       const form = new FormData();
@@ -847,6 +848,14 @@ async function runE2ETests() {
       const zipInternalEntry = files.find(f => f.library_path && f.library_path.includes('::nested_part.stl'));
       assert(zipInternalEntry, 'Internal STL inside uploaded ZIP archive was not indexed');
       assert(zipInternalEntry.file_type === 'stl', `Expected internal zip file to be "stl", got ${zipInternalEntry.file_type}`);
+
+      const zipGcodeEntry = files.find(f => f.library_path && f.library_path.includes('::plates/nested_plate.gcode'));
+      assert(zipGcodeEntry, 'Internal G-code inside uploaded ZIP archive was not indexed');
+      const previewUrl = `${baseUrl}/api/files/${zipGcodeEntry.id}/stream?preview=1`;
+      const zipPreview = await fetch(previewUrl, { headers: { Cookie: adminSession.cookie } });
+      assert(zipPreview.headers.get('content-type') === 'application/x-toolpath', `Expected a toolpath for G-code inside a ZIP, got ${zipPreview.status} ${zipPreview.headers.get('content-type')}`);
+      const refusedPreview = await fetch(`${previewUrl}&share=invalid_slug_123`);
+      assert(refusedPreview.status === 403, `Expected 403 for a G-code preview with an invalid share token, got ${refusedPreview.status}`);
     });
 
     await check('Direct slicer file upload endpoint (/api/upload-slicer)', async () => {

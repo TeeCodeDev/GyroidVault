@@ -1,7 +1,7 @@
 /* ─── 3D STL Viewer ───────────────────────────────────────────────────── */
 const Viewer = {
   meshPreviewUrl(url) {
-    if (!/\.(stl|gcode)(\?|$)/i.test(url) || /[?&]preview=1\b/.test(url)) return url;
+    if (!/(\.(stl|gcode)|\/stream)(\?|$)/i.test(url) || /[?&]preview=1\b/.test(url)) return url;
     return url + (url.includes('?') ? '&' : '?') + 'preview=1';
   },
 

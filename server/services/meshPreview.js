@@ -67,6 +67,32 @@ function resolveInside(root, reqPath) {
   return abs;
 }
 
+async function sendPreview(req, res, src, stat) {
+  try {
+    const { file, key } = await getPreview(src, stat);
+    const { size } = fs.statSync(file);
+    const etag = `"mesh-${key}"`;
+    res.setHeader('ETag', etag);
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.setHeader('Content-Type', formatOf(src).type);
+    if (req.headers['if-none-match'] === etag) return res.status(304).end();
+
+    const acceptsGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
+    if (acceptsGzip) {
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Content-Length', size);
+      if (req.method === 'HEAD') return res.end();
+      return pipeline(fs.createReadStream(file), res, () => {});
+    }
+    if (req.method === 'HEAD') return res.end();
+    return pipeline(fs.createReadStream(file), zlib.createGunzip(), res, () => {});
+  } catch (err) {
+    logger.warn('MeshPreview', `${path.basename(src)}: ${err.message}, serving original`);
+    return null;
+  }
+}
+
 // Serves a gzipped binary STL, or the toolpath of a gcode file, in place of the
 // original when the viewer asks for ?preview=1. Files are converted once and
 // cached by path, size and mtime, so the viewer downloads a fraction of the
@@ -84,28 +110,7 @@ function meshPreviewMiddleware(root) {
     try { stat = fs.statSync(abs); } catch { return next(); }
     if (!stat.isFile() || stat.size < format.minSize) return next();
 
-    try {
-      const { file, key } = await getPreview(abs, stat);
-      const etag = `"mesh-${key}"`;
-      res.setHeader('ETag', etag);
-      res.setHeader('Cache-Control', 'no-cache');
-      res.setHeader('Vary', 'Accept-Encoding');
-      res.setHeader('Content-Type', format.type);
-      if (req.headers['if-none-match'] === etag) return res.status(304).end();
-
-      const acceptsGzip = /\bgzip\b/.test(req.headers['accept-encoding'] || '');
-      if (acceptsGzip) {
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Content-Length', fs.statSync(file).size);
-        if (req.method === 'HEAD') return res.end();
-        return pipeline(fs.createReadStream(file), res, () => {});
-      }
-      if (req.method === 'HEAD') return res.end();
-      pipeline(fs.createReadStream(file), zlib.createGunzip(), res, () => {});
-    } catch (err) {
-      logger.warn('MeshPreview', `${path.basename(abs)}: ${err.message}, serving original`);
-      next();
-    }
+    if (!await sendPreview(req, res, abs, stat)) next();
   };
 }
 
@@ -118,17 +123,17 @@ async function warmMeshPreviews() {
   warming = true;
   try {
     const { all } = require('../database');
-    const rows = all("SELECT filename, library_path FROM files WHERE (file_type = 'gcode' OR (file_type = 'stl' AND file_size >= ?)) AND COALESCE(is_archive_entry, 0) = 0", [MIN_SIZE]);
+    const rows = all("SELECT filename, library_path, is_archive_entry FROM files WHERE file_type = 'gcode' OR (file_type = 'stl' AND file_size >= ? AND COALESCE(is_archive_entry, 0) = 0)", [MIN_SIZE]);
     const live = new Set();
     let built = 0;
     for (const row of rows) {
       const abs = row.library_path || path.join(UPLOADS_DIR, row.filename);
       let stat;
-      try { stat = fs.statSync(abs); } catch { continue; }
+      try { stat = fs.statSync(row.is_archive_entry ? abs.split('::')[0] : abs); } catch { continue; }
       if (!stat.isFile() || !formatOf(abs)) continue;
       const name = cacheName(abs, stat);
       live.add(name);
-      if (failed.has(name) || fs.existsSync(path.join(CACHE_DIR, name))) continue;
+      if (row.is_archive_entry || failed.has(name) || fs.existsSync(path.join(CACHE_DIR, name))) continue;
       try {
         if (/\.stl$/i.test(abs) && isBinaryStl(abs, stat.size)) continue;
         await getPreview(abs, stat);
@@ -155,4 +160,4 @@ async function warmMeshPreviews() {
   }
 }
 
-module.exports = { meshPreviewMiddleware, getPreview, warmMeshPreviews };
+module.exports = { meshPreviewMiddleware, sendPreview, warmMeshPreviews };

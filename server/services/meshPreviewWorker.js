@@ -1,10 +1,17 @@
 const fs = require('fs');
 const zlib = require('zlib');
+const AdmZip = require('adm-zip');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { parentPort, workerData } = require('worker_threads');
 const { isBinaryStl } = require('../utils/stlFormat');
 const { gcodeToolpath } = require('../utils/gcodeToolpath');
+const { getZipEntryBuffer } = require('../utils/zipEntry');
+
+function readZipEntry(src) {
+  const [zipPath, entryPath] = src.split('::');
+  return getZipEntryBuffer(new AdmZip(zipPath).getEntry(entryPath));
+}
 
 function asciiToBinary(text) {
   let count = 0;
@@ -29,12 +36,13 @@ function asciiToBinary(text) {
 async function run() {
   const { src, dest } = workerData;
   const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  const size = fs.statSync(src).size;
+  const input = src.includes('::') ? readZipEntry(src) : null;
+  const size = input ? input.length : fs.statSync(src).size;
 
   let source;
   let details;
   if (/\.gcode$/i.test(src)) {
-    const { data, header } = gcodeToolpath(fs.readFileSync(src));
+    const { data, header } = gcodeToolpath(input || fs.readFileSync(src));
     source = Readable.from([data]);
     details = `${header.count} points, ${header.layers.length} layers`;
   } else if (isBinaryStl(src, size)) {
