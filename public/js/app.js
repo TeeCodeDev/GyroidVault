@@ -785,7 +785,7 @@ const App = {
         headerEl.innerHTML = `
           <div style="flex:1;display:flex;align-items:center;gap:12px">
             ${UI.breadcrumbs(data.currentPath)}
-            ${this.currentUser ? `<button class="btn btn-secondary btn-sm" onclick="App.handleCreateFolder('${data.currentPath}')">+ New Folder</button>` : ''}
+            ${this.currentUser ? `<button class="btn btn-secondary btn-sm" onclick="App.handleCreateFolder(${UI.jsString(data.currentPath)})">+ New Folder</button>` : ''}
           </div>
           <div style="display:flex;align-items:center;gap:12px">
             <span style="font-size:0.85rem;color:var(--text-muted);white-space:nowrap" id="browse-counter">Showing ${data.folders.length} Folders / ${fileCount} Files</span>
@@ -2546,7 +2546,7 @@ const App = {
             ${file.folderPath ? `<span>·</span><span style="display:inline-flex;align-items:center;gap:3px;color:#f59e0b"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>${file.folderPath}</span>` : ''}
           </div>
           <div style="display:flex;gap:8px;align-items:center">
-            ${(is3D || isGcode) ? `<button class="btn btn-secondary btn-sm" onclick="App.previewFileModal('${file.url}', '${file.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}', '${file.type}')">Full Screen</button>` : ''}
+            ${(is3D || isGcode) ? `<button class="btn btn-secondary btn-sm" onclick="App.previewFileModal(${UI.jsString(file.url)}, ${UI.jsString(file.name)}, '${file.type}')">Full Screen</button>` : ''}
             ${file.id ? `<a href="/api/files/${file.id}/download" class="btn btn-primary btn-sm" download>Download</a>` : `<a href="${file.url}" class="btn btn-primary btn-sm" download="${file.name}">Download</a>`}
           </div>
         </div>
