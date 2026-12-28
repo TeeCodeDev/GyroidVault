@@ -672,6 +672,7 @@ const Viewer = {
                   }
                 }
               });
+              object.rotation.x = -Math.PI / 2; // Convert 3MF Z-up coordinates to Three.js Y-up (Issue #96)
               const box = new THREE.Box3().setFromObject(object);
               box.getSize(rawSize);
               resolve({ object, rawSize, is3MF: true, hasNativeColors, meshes });
@@ -726,7 +727,7 @@ const Viewer = {
 
           const loadedParts = await Promise.all(
             modelFiles.map((f, idx) => {
-              const u = `${f.url || '/uploads/'+f.filename}?t=${Date.now()}`;
+              const u = f.url || '/uploads/'+f.filename;
               const col = partPalette[idx % partPalette.length];
               return loadGeometryPromise(u, f.file_type, col).catch(err => {
                 console.warn('Failed to load part:', f.filename, err);
@@ -834,7 +835,7 @@ const Viewer = {
         } else {
           // Single Part
           const singleFile = modelFiles.find(f => String(f.id) === String(selection)) || modelFiles[0];
-          const singleUrl = singleFile ? `${singleFile.url || '/uploads/'+singleFile.filename}?t=${Date.now()}` : fileUrl;
+          const singleUrl = singleFile ? (singleFile.url || '/uploads/'+singleFile.filename) : fileUrl;
           const singleType = singleFile ? singleFile.file_type : fileType;
 
           const loaded = await loadGeometryPromise(singleUrl, singleType, new THREE.Color(currentColorHex).getHex());
@@ -1106,6 +1107,7 @@ const Viewer = {
         let modelCenterY = 0;
 
         if (is3MF) {
+          object.rotation.x = -Math.PI / 2; // Convert 3MF Z-up coordinates to Three.js Y-up (Issue #96)
           const box = new THREE.Box3().setFromObject(object);
           const size = new THREE.Vector3();
           box.getSize(size);

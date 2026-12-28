@@ -480,6 +480,154 @@ async function runStaticAndUiChecks() {
     assert(styleCss.includes('html[data-theme="light"] .sidebar-nav-item.active'), 'Expected light theme sidebar active item override');
     assert(styleCss.includes('.viewer-pill select'), 'Expected viewer-pill select styling');
   });
+
+  await check('Sidebar category list shows the first 10 categories with a "Show all" / "Show less" toggle', async () => {
+    const sidebarList = { innerHTML: '' };
+    const sidebarGroup = { style: {} };
+    const origGetElementById = sandbox.document.getElementById;
+    sandbox.document.getElementById = (id) => {
+      if (id === 'sidebar-categories-list') return sidebarList;
+      if (id === 'sidebar-categories-group') return sidebarGroup;
+      return origGetElementById(id);
+    };
+    const origCategories = App.cache.categories;
+    try {
+      const countLinks = () => (sidebarList.innerHTML.match(/href="#\/models\?category=/g) || []).length;
+      sandbox.localStorage.removeItem('pv_sidebar_categories_expanded');
+
+      App.cache.categories = Array.from({ length: 10 }, (_, i) => ({ id: i + 1, name: `Cat ${i + 1}`, color: '#00d4ff' }));
+      App.renderSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links, got ${countLinks()}`);
+      assert(!sidebarList.innerHTML.includes('App.toggleSidebarCategories()'), 'Toggle must not render with 10 or fewer categories');
+
+      App.cache.categories = Array.from({ length: 12 }, (_, i) => ({ id: i + 1, name: `Cat ${i + 1}`, color: '#00d4ff' }));
+      App.renderSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links when collapsed, got ${countLinks()}`);
+      assert(sidebarList.innerHTML.includes('Show all (12)'), 'Expected "Show all (12)" toggle');
+
+      App.toggleSidebarCategories();
+      assert(countLinks() === 12, `Expected 12 category links when expanded, got ${countLinks()}`);
+      assert(sidebarList.innerHTML.includes('Show less'), 'Expected "Show less" toggle when expanded');
+      assert(sandbox.localStorage.getItem('pv_sidebar_categories_expanded') === 'true', 'Expected expanded state in localStorage');
+
+      App.toggleSidebarCategories();
+      assert(countLinks() === 10, `Expected 10 category links after collapsing, got ${countLinks()}`);
+    } finally {
+      sandbox.document.getElementById = origGetElementById;
+      App.cache.categories = origCategories;
+      sandbox.localStorage.removeItem('pv_sidebar_categories_expanded');
+    }
+  });
+
+  await check('Edit Model form submit keeps custom_meta when the form has no custom metadata fields', async () => {
+    const origFormData = sandbox.FormData;
+    const origUpdateModel = API.updateModel;
+    const origHelpers = { toast: App.toast, closeModal: App.closeModal, renderModelDetail: App.renderModelDetail };
+    sandbox.FormData = class {
+      constructor(form) { this.form = form; }
+      get(k) { return k in this.form._values ? this.form._values[k] : null; }
+      getAll(k) { return this.form._multi[k] || []; }
+      has(k) { return k in this.form._values; }
+    };
+    const fakeForm = (withMetaContainer) => ({
+      _values: { name: 'Benchy', description: 'Edited', print_tips: '', source_url: '', category_id: '' },
+      _multi: withMetaContainer ? { 'meta_keys[]': ['Designer'], 'meta_values[]': ['Fred'] } : {},
+      querySelectorAll: () => [],
+      querySelector: (sel) => (withMetaContainer && sel === '#custom-meta-container') ? {} : null
+    });
+    let sent = null;
+    API.updateModel = async (id, data) => { sent = data; return {}; };
+    App.toast = () => {};
+    App.closeModal = () => {};
+    App.renderModelDetail = () => {};
+    try {
+      await App.handleModelSubmit({ preventDefault: () => {}, target: fakeForm(false) }, 1);
+      assert(sent, 'Expected API.updateModel to be called');
+      assert(!('custom_meta' in sent), `custom_meta must not be sent when the form has no metadata fields (would wipe it), got ${JSON.stringify(sent.custom_meta)}`);
+
+      sent = null;
+      await App.handleModelSubmit({ preventDefault: () => {}, target: fakeForm(true) }, 1);
+      assert(sent && sent.custom_meta && sent.custom_meta.Designer === 'Fred', `Expected custom_meta from metadata fields, got ${JSON.stringify(sent && sent.custom_meta)}`);
+    } finally {
+      sandbox.FormData = origFormData;
+      API.updateModel = origUpdateModel;
+      Object.assign(App, origHelpers);
+    }
+  });
+
+  await check('Open-in-slicer links use the real file name (URL-safe) instead of "model.<ext>"', () => {
+    const cases = [
+      [['Zubehör Halter.stl', '3mf'], 'Zubehoer_Halter.3mf'],
+      [['Zubeho\u0308r.stl', '3mf'], 'Zubehoer.3mf'],
+      [['XL (for AMS) Cherry blossoms - HueForge - 220x160mm.3mf', '3mf'], 'XL_(for_AMS)_Cherry_blossoms_-_HueForge_-_220x160mm.3mf'],
+      [['Café Größe.STL', 'stl'], 'Cafe_Groesse.stl'],
+      [['Benchy_v2.final.3mf', '3mf'], 'Benchy_v2.final.3mf'],
+      [['???.stl', 'stl'], 'model.stl'],
+      [['', '3mf'], 'model.3mf'],
+      [[null, 'stl'], 'model.stl']
+    ];
+    for (const [[name, ext], expected] of cases) {
+      const got = UI.slicerFileName(name, ext);
+      assert(got === expected, `slicerFileName(${JSON.stringify(name)}, "${ext}") expected "${expected}", got "${got}"`);
+    }
+    const long = UI.slicerFileName('a'.repeat(150) + '.stl', 'stl');
+    assert(long === 'a'.repeat(100) + '.stl', `Expected long names to be cut to 100 characters, got ${long.length - 4}`);
+
+    const savedUser = App.currentUser;
+    App.currentUser = { ...savedUser, preferred_slicer: 'bambustudio' };
+    try {
+      const model = { ...mockModel, files: [{ id: 42, model_id: 1, filename: 'abc123.stl', original_name: 'Zubehör Halter.stl', file_type: 'stl', file_size: 1000, url: '/uploads/abc123.stl' }] };
+      const html = UI.modelDetail(model, false);
+      assert(html.includes('bambustudio://open?file=') && html.includes('/api/files/42/3mf/Zubehoer_Halter.3mf'), 'Expected Bambu Studio link with real file name');
+      assert(html.includes('orcaslicer://open?file=') && html.includes('/api/files/42/download/Zubehoer_Halter.stl'), 'Expected OrcaSlicer link with real file name');
+      assert(!html.includes('/3mf/model.3mf') && !html.includes('/download/model.stl'), 'Slicer links must not use the generic "model.<ext>" name anymore');
+    } finally {
+      App.currentUser = savedUser;
+    }
+  });
+
+  await check('3MF Z-up to Y-up rotation (Issue #96), Default Print Material (Issue #91), Gallery (#92), Video (#46) & 3MF/FileTypes utils', () => {
+    // Issue #96: viewer.js rotates 3MF objects by -Math.PI / 2 before bounding box calculation
+    const viewerSrc = fs.readFileSync(path.join(ROOT_DIR, 'public', 'js', 'viewer.js'), 'utf8');
+    const rotMatches = viewerSrc.match(/object\.rotation\.x\s*=\s*-Math\.PI\s*\/\s*2/g) || [];
+    assert(rotMatches.length >= 2, `Expected 3MF rotation fix in both Studio and Thumbnail renderer, found ${rotMatches.length}`);
+
+    // Issue #91: UI.printForm respects gv_default_material in localStorage
+    sandbox.localStorage.setItem('gv_default_material', 'PETG');
+    try {
+      const formHtml = UI.printForm(1, [
+        { id: 1, name: 'ABS', is_preset: 1 },
+        { id: 2, name: 'PETG', is_preset: 1 },
+        { id: 3, name: 'PLA', is_preset: 1 }
+      ]);
+      assert(formHtml.includes('<option value="2" selected>PETG</option>'), 'Expected PETG to be pre-selected in printForm (Issue #91)');
+    } finally {
+      sandbox.localStorage.removeItem('gv_default_material');
+    }
+
+    // Issue #92 & #46: Photo gallery & Video preview in UI.modelDetail
+    const mediaModel = {
+      ...mockModel,
+      files: [
+        { id: 10, filename: 'photo1.png', original_name: 'photo1.png', file_type: 'image', file_size: 1234, url: '/uploads/photo1.png' },
+        { id: 11, filename: 'timelapse.mp4', original_name: 'timelapse.mp4', file_type: 'video', file_size: 5678, url: '/uploads/timelapse.mp4' }
+      ]
+    };
+    const detailHtml = UI.modelDetail(mediaModel, false);
+    assert(detailHtml.includes('Photo Gallery (1)') && detailHtml.includes('App.openLightbox('), 'Expected Photo Gallery & Lightbox trigger (Issue #92)');
+    assert(detailHtml.includes('App.openVideoPreview('), 'Expected Video Play button for .mp4 file (Issue #46)');
+
+    // Unit check: fileTypes & 3mf mesh conversion
+    const { getFileType, getMimeType } = require('../server/utils/fileTypes');
+    assert(getFileType('clip.mp4') === 'video', 'Expected mp4 -> video');
+    assert(getMimeType('clip.mp4') === 'video/mp4', 'Expected mp4 -> video/mp4');
+    const { stlToMesh, meshTo3mf } = require('../server/utils/3mf');
+    const stlText = 'solid t\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid t\n';
+    const mesh = stlToMesh(Buffer.from(stlText, 'utf8'));
+    assert(mesh.tris.length === 1 && mesh.verts.length === 3, 'Expected 1 triangle and 3 vertices from ASCII STL');
+    const mfBuf = meshTo3mf(mesh);
+    assert(mfBuf.length > 50, 'Expected non-empty 3MF buffer from meshTo3mf');
+  });
 }
 
 // ─── 2. END-TO-END API, FUNCTIONAL & SECURITY TESTS ─────────────────────────
@@ -1154,6 +1302,82 @@ async function runE2ETests() {
       assert(remainingArchiveEntries.length === 0, `Expected 0 virtual archive entries after disabling scan_zip_archives, got ${remainingArchiveEntries.length} (Issue #78)`);
     });
 
+    await check('Folder view move/delete/tag/category only affect the selected folder, not siblings with the same name prefix (Issue #98 guard)', async () => {
+      const root = path.join(tmpLibDir, 'Prefix Guard');
+      const stl = 'solid p\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 5 0 0\nvertex 0 5 0\nendloop\nendfacet\nendsolid p\n';
+      const names = ['Horse', 'Horse Fred', 'Dog', 'Dog House', 'Bird', 'Bird Nest', 'Cat', 'Cat Tree', 'Bolt_1', 'BoltX1'];
+      for (const n of names) {
+        fs.mkdirSync(path.join(root, n), { recursive: true });
+        fs.writeFileSync(path.join(root, n, 'part.stl'), stl, 'utf8');
+      }
+      fs.mkdirSync(path.join(root, 'Target'), { recursive: true });
+
+      const startScan = await apiReq('/api/library/scan', { method: 'POST', session: adminSession });
+      assert(startScan.status === 200, `Scan start failed (${startScan.status})`);
+      for (let i = 0; i < 40; i++) {
+        await new Promise(r => setTimeout(r, 100));
+        const st = await apiReq('/api/library/scan/status', { session: adminSession });
+        if (st.status === 200 && !st.data.isScanning) break;
+      }
+
+      const findModel = async (name) => {
+        const res = await apiReq(`/api/models?search=${encodeURIComponent(name)}&limit=100`, { session: adminSession });
+        for (const m of (res.data.models || []).filter(x => x.name === name)) {
+          const detail = await apiReq(`/api/models/${m.id}`, { session: adminSession });
+          if ((detail.data.library_path || '').startsWith(root + path.sep)) return detail.data;
+        }
+        return null;
+      };
+      const tagNames = m => (m?.tags || []).map(t => t.name);
+      const rel = p => p ? path.relative(root, p) : p;
+
+      const tagFred = await apiReq('/api/browse/bulk-tag', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Horse Fred'], tags: ['NEW:issue98-fred'] } });
+      assert(tagFred.status === 200, `bulk-tag failed (${tagFred.status})`);
+      const fredBefore = await findModel('Horse Fred');
+      assert(fredBefore, 'Scanner did not index "Horse Fred"');
+
+      const move = await apiReq('/api/browse/move', { method: 'POST', session: adminSession, body: { source: 'Prefix Guard/Horse', target: 'Prefix Guard/Target' } });
+      assert(move.status === 200, `move failed (${move.status})`);
+
+      const horse = await findModel('Horse');
+      assert(rel(horse?.library_path) === path.join('Target', 'Horse'), `Expected moved model path Target/Horse, got ${rel(horse?.library_path)}`);
+      assert(rel(horse?.files?.[0]?.library_path) === path.join('Target', 'Horse', 'part.stl'), `Expected moved file path Target/Horse/part.stl, got ${rel(horse?.files?.[0]?.library_path)}`);
+
+      const fredAfterMove = await findModel('Horse Fred');
+      assert(rel(fredAfterMove?.library_path) === 'Horse Fred', `Sibling "Horse Fred" model path changed by move: ${rel(fredAfterMove?.library_path)} (Issue #98)`);
+      assert(rel(fredAfterMove?.files?.[0]?.library_path) === path.join('Horse Fred', 'part.stl'), `Sibling "Horse Fred" file path changed by move: ${rel(fredAfterMove?.files?.[0]?.library_path)} (Issue #98)`);
+
+      const sync = await apiReq('/api/library/sync', { method: 'POST', session: adminSession });
+      assert(sync.status === 200, `sync failed (${sync.status})`);
+      const fredAfterSync = await findModel('Horse Fred');
+      assert(fredAfterSync && fredAfterSync.id === fredBefore.id, `"Horse Fred" was removed by library sync after moving "Horse" (Issue #98)`);
+      assert(tagNames(fredAfterSync).includes('issue98-fred'), `"Horse Fred" lost its tag after move + sync (Issue #98)`);
+
+      const del = await apiReq('/api/browse/bulk-delete', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Dog'] } });
+      assert(del.status === 200, `bulk-delete failed (${del.status})`);
+      assert(!(await findModel('Dog')), 'Expected "Dog" to be removed by bulk-delete');
+      assert(await findModel('Dog House'), 'Sibling "Dog House" was removed by bulk-delete of "Dog" (Issue #98)');
+
+      await apiReq('/api/browse/bulk-tag', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Bird'], tags: ['NEW:issue98-bird'] } });
+      assert(tagNames(await findModel('Bird')).includes('issue98-bird'), 'Expected "Bird" to get the tag');
+      assert(!tagNames(await findModel('Bird Nest')).includes('issue98-bird'), 'Sibling "Bird Nest" was tagged by bulk-tag of "Bird" (Issue #98)');
+
+      const cat = await apiReq('/api/categories', { method: 'POST', session: adminSession, body: { name: 'Issue98 Cat', color: '#22c55e' } });
+      assert(cat.data?.id, `Category creation failed (${cat.status})`);
+      await apiReq('/api/browse/bulk-category', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Cat'], category_id: cat.data.id } });
+      assert((await findModel('Cat'))?.category_id === cat.data.id, 'Expected "Cat" to get the category');
+      assert((await findModel('Cat Tree'))?.category_id !== cat.data.id, 'Sibling "Cat Tree" got the category of "Cat" (Issue #98)');
+
+      const bulkMove = await apiReq('/api/browse/bulk-move', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard/Bolt_1', 'Prefix Guard/Does Not Exist'], target: 'Prefix Guard/Target' } });
+      assert(bulkMove.status === 200, `bulk-move failed (${bulkMove.status})`);
+      assert(rel((await findModel('Bolt_1'))?.library_path) === path.join('Target', 'Bolt_1'), 'Expected "Bolt_1" to be moved to Target');
+      assert(rel((await findModel('BoltX1'))?.library_path) === 'BoltX1', 'Sibling "BoltX1" was changed by bulk-move of "Bolt_1" (Issue #98)');
+
+      const cleanup = await apiReq('/api/browse/bulk-delete', { method: 'POST', session: adminSession, body: { paths: ['Prefix Guard'] } });
+      assert(cleanup.status === 200, `Cleanup bulk-delete failed (${cleanup.status})`);
+      assert(!(await findModel('Horse Fred')), 'Expected all "Prefix Guard" models to be removed by cleanup');
+    });
+
     await check('Scan Method: Folder Mode (with root file grouping) vs. File Mode (companion pairing & re-scan) (Issue #5 guard)', async () => {
       const runScanAndWait = async () => {
         const startScan = await apiReq('/api/library/scan', { method: 'POST', session: adminSession });
@@ -1592,6 +1816,16 @@ async function runE2ETests() {
         }
       };
 
+      const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+      const jwkPublic = { ...publicKey.export({ format: 'jwk' }), kid: 'test-key-1', use: 'sig', alg: 'RS256' };
+      const signMockIdToken = (claims) => {
+        const header = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT', kid: 'test-key-1' })).toString('base64url');
+        const payload = Buffer.from(JSON.stringify(claims)).toString('base64url');
+        const sig = crypto.sign('RSA-SHA256', Buffer.from(`${header}.${payload}`), privateKey).toString('base64url');
+        return `${header}.${payload}.${sig}`;
+      };
+      let lastNonce = null;
+
       const mockIdpServer = http.createServer((req, res) => {
         const u = new URL(req.url, `http://${req.headers.host}`);
         if (u.pathname === '/.well-known/openid-configuration') {
@@ -1600,8 +1834,12 @@ async function runE2ETests() {
             issuer: `http://${req.headers.host}`,
             authorization_endpoint: `http://${req.headers.host}/authorize`,
             token_endpoint: `http://${req.headers.host}/token`,
-            userinfo_endpoint: `http://${req.headers.host}/userinfo`
+            userinfo_endpoint: `http://${req.headers.host}/userinfo`,
+            jwks_uri: `http://${req.headers.host}/jwks`
           }));
+        } else if (u.pathname === '/jwks') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ keys: [jwkPublic] }));
         } else if (u.pathname === '/token' && req.method === 'POST') {
           let body = '';
           req.on('data', d => body += d);
@@ -1613,13 +1851,17 @@ async function runE2ETests() {
               res.writeHead(400, { 'Content-Type': 'application/json' });
               return res.end(JSON.stringify({ error: 'invalid_grant' }));
             }
-            const idTokenPayload = {
+            const nowSec = Math.floor(Date.now() / 1000);
+            const idToken = signMockIdToken({
+              iss: `http://${req.headers.host}`,
               sub: user.sub,
               email: user.email,
               preferred_username: user.preferred_username,
-              aud: 'gyroid_client_id'
-            };
-            const idToken = 'eyJhbGciOiJub25lIn0.' + Buffer.from(JSON.stringify(idTokenPayload)).toString('base64url') + '.';
+              aud: 'gyroid_client_id',
+              nonce: lastNonce,
+              iat: nowSec,
+              exp: nowSec + 300
+            });
             res.writeHead(200, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({
               access_token: 'mock_access_' + code,
@@ -1686,18 +1928,22 @@ async function runE2ETests() {
         assert(stateParam, 'Expected state query parameter');
 
         const stateCookie = (loginRes.setCookie || '').match(/oidc_state=([^;]+)/)?.[1];
-        assert(stateCookie, 'Expected oidc_state cookie to be set');
+        const nonceCookie = (loginRes.setCookie || '').match(/oidc_nonce=([^;]+)/)?.[1];
+        const verifierCookie = (loginRes.setCookie || '').match(/oidc_verifier=([^;]+)/)?.[1];
+        assert(stateCookie && nonceCookie && verifierCookie, 'Expected oidc_state, oidc_nonce, and oidc_verifier cookies to be set');
+        assert(redirectUrl.searchParams.get('code_challenge_method') === 'S256', 'Expected PKCE S256 challenge');
+        lastNonce = redirectUrl.searchParams.get('nonce');
 
         const badStateRes = await apiReq(`/api/auth/oidc/callback?code=auth_code_admin&state=wrong_state`, {
           redirect: 'manual',
-          headers: { 'Cookie': `oidc_state=${stateCookie}` }
+          headers: { 'Cookie': `oidc_state=${stateCookie}; oidc_nonce=${nonceCookie}; oidc_verifier=${verifierCookie}` }
         });
         assert(badStateRes.status === 302, 'Expected 302 on failed state');
         assert(badStateRes.location.includes('error=sso_failed'), `Expected error redirect on state mismatch: ${badStateRes.location}`);
 
         const goodCallback = await apiReq(`/api/auth/oidc/callback?code=auth_code_admin&state=${stateParam}`, {
           redirect: 'manual',
-          headers: { 'Cookie': `oidc_state=${stateCookie}` }
+          headers: { 'Cookie': `oidc_state=${stateCookie}; oidc_nonce=${nonceCookie}; oidc_verifier=${verifierCookie}` }
         });
         assert(goodCallback.status === 302, `Expected 302 from callback, got ${goodCallback.status}`);
         assert(goodCallback.location.includes('sso=1'), `Expected redirect to /?sso=1, got ${goodCallback.location}`);
@@ -1716,10 +1962,13 @@ async function runE2ETests() {
         const redirectUrl2 = new URL(loginRes2.location);
         const stateParam2 = redirectUrl2.searchParams.get('state');
         const stateCookie2 = (loginRes2.setCookie || '').match(/oidc_state=([^;]+)/)?.[1];
+        const nonceCookie2 = (loginRes2.setCookie || '').match(/oidc_nonce=([^;]+)/)?.[1];
+        const verifierCookie2 = (loginRes2.setCookie || '').match(/oidc_verifier=([^;]+)/)?.[1];
+        lastNonce = redirectUrl2.searchParams.get('nonce');
 
         const linkCallback = await apiReq(`/api/auth/oidc/callback?code=auth_code_link&state=${stateParam2}`, {
           redirect: 'manual',
-          headers: { 'Cookie': `oidc_state=${stateCookie2}` }
+          headers: { 'Cookie': `oidc_state=${stateCookie2}; oidc_nonce=${nonceCookie2}; oidc_verifier=${verifierCookie2}` }
         });
         assert(linkCallback.status === 302 && linkCallback.location.includes('sso=1'), `Linking callback failed: ${linkCallback.location}`);
         const linkSession = (linkCallback.setCookie || '').match(/pv_token=([^;]+)/)?.[0];
@@ -1984,10 +2233,25 @@ async function runE2ETests() {
       assert(restoreData.success === true, 'Expected success=true in restore response');
     });
 
-    await check('Native Model Context Protocol (MCP) Server: protocol negotiation, tools/list & tools/call', async () => {
-      // 1. Protocol initialize negotiation
+    await check('Native Model Context Protocol (MCP) Server: auth, RBAC, protocol negotiation, tools/list & tools/call', async () => {
+      // 0. Unauthenticated and viewer access must be rejected
+      const unauthRes = await apiReq('/api/mcp', {
+        method: 'POST',
+        body: { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'list_collections', arguments: {} } }
+      });
+      assert(unauthRes.status === 401, `Expected 401 for unauthenticated MCP request, got ${unauthRes.status}`);
+
+      const viewerRes = await apiReq('/api/mcp', {
+        method: 'POST',
+        session: viewerSession,
+        body: { jsonrpc: '2.0', id: 0, method: 'tools/call', params: { name: 'update_model', arguments: { model_id: 1, name: 'x' } } }
+      });
+      assert(viewerRes.status === 403, `Expected 403 for viewer MCP POST request, got ${viewerRes.status}`);
+
+      // 1. Protocol initialize negotiation (authenticated)
       const initRes = await apiReq('/api/mcp', {
         method: 'POST',
+        session: adminSession,
         body: {
           jsonrpc: '2.0',
           id: 1,
@@ -2002,6 +2266,7 @@ async function runE2ETests() {
       // 2. Discover MCP tools list
       const listToolsRes = await apiReq('/api/mcp', {
         method: 'POST',
+        session: adminSession,
         body: { jsonrpc: '2.0', id: 2, method: 'tools/list' }
       });
       assert(listToolsRes.status === 200, `Expected 200 for tools/list, got ${listToolsRes.status}`);
@@ -2015,6 +2280,7 @@ async function runE2ETests() {
       // 3. Execute tools/call: search_models
       const searchCallRes = await apiReq('/api/mcp', {
         method: 'POST',
+        session: adminSession,
         body: {
           jsonrpc: '2.0',
           id: 3,
@@ -2025,6 +2291,115 @@ async function runE2ETests() {
       assert(searchCallRes.status === 200, `Expected 200 for tools/call, got ${searchCallRes.status}`);
       const parsedContent = JSON.parse(searchCallRes.data.result.content[0].text);
       assert(parsedContent.count >= 1, 'Expected at least 1 model in MCP search results');
+    });
+
+    await check('Security: API key generation, Bearer auth, revocation, and Viewer profile update', async () => {
+      const keyRes = await apiReq('/api/auth/api-key', {
+        method: 'POST',
+        session: adminSession,
+        body: { name: 'CI Test Key', expires_days: 7 }
+      });
+      assert(keyRes.status === 200 && keyRes.data.api_key, `Expected API key, got ${keyRes.status}`);
+
+      // Bearer token works on /api/mcp without CSRF token
+      const mcpBearer = await apiReq('/api/mcp', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${keyRes.data.api_key}` },
+        body: { jsonrpc: '2.0', id: 10, method: 'ping' }
+      });
+      assert(mcpBearer.status === 200, `Expected 200 with Bearer API key on /api/mcp, got ${mcpBearer.status}`);
+
+      // Revoke API key and verify it is rejected
+      const listKeys = await apiReq('/api/auth/api-keys', { session: adminSession });
+      assert(listKeys.status === 200 && Array.isArray(listKeys.data) && listKeys.data.length >= 1, 'Expected API keys list');
+      const createdKey = listKeys.data.find(k => k.jti === keyRes.data.jti);
+      assert(createdKey, 'Expected created API key in list');
+
+      const revRes = await apiReq(`/api/auth/api-keys/${createdKey.id}`, { method: 'DELETE', session: adminSession });
+      assert(revRes.status === 200, `Expected 200 revoking key, got ${revRes.status}`);
+
+      const mcpRevoked = await apiReq('/api/mcp', {
+        method: 'POST',
+        headers: { 'Authorization': `Bearer ${keyRes.data.api_key}` },
+        body: { jsonrpc: '2.0', id: 11, method: 'ping' }
+      });
+      assert(mcpRevoked.status === 401, `Expected 401 for revoked API key, got ${mcpRevoked.status}`);
+
+      // Viewer can update own profile (auth.js req.baseUrl + req.path fix)
+      const profRes = await apiReq('/api/auth/profile', {
+        method: 'PUT',
+        session: viewerSession,
+        body: { preferred_slicer: 'orcaslicer' }
+      });
+      assert(profRes.status === 200, `Expected 200 for viewer updating own profile, got ${profRes.status}`);
+
+      // Settings allowlist blocks internal jwt_secret overwrite
+      const badSetting = await apiReq('/api/settings/system', {
+        method: 'POST',
+        session: adminSession,
+        body: { jwt_secret: 'hacked_secret_value_should_be_ignored' }
+      });
+      assert(badSetting.status === 200, 'Expected 200 from settings');
+      const sysAfter = await apiReq('/api/settings/system', { session: adminSession });
+      assert(sysAfter.data.jwt_secret !== 'hacked_secret_value_should_be_ignored', 'jwt_secret must not be overwritable via /api/settings/system');
+    });
+
+    await check('Kit Checklist (part print_status), Smart Collections, Import SSRF Guard, Stats & Duplicates API', async () => {
+      // 1. Create a model with 2 STL files and toggle part print_status
+      const kitModelRes = await apiReq('/api/models', {
+        method: 'POST',
+        session: adminSession,
+        body: { name: 'Kit Checklist Test' }
+      });
+      assert(kitModelRes.status === 201, `Create kit model failed: ${kitModelRes.status}`);
+      const kitId = kitModelRes.data.id;
+
+      const stlBlob = new Blob(['solid p\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 2 0 0\nvertex 0 2 0\nendloop\nendfacet\nendsolid p\n'], { type: 'model/stl' });
+      const fd = new FormData();
+      fd.append('files', stlBlob, 'part_a.stl');
+      fd.append('files', stlBlob, 'part_b.stl');
+      const upRes = await fetch(`${baseUrl}/api/models/${kitId}/files`, {
+        method: 'POST',
+        headers: { 'Cookie': adminSession.cookie, 'x-csrf-token': adminSession.csrfToken },
+        body: fd
+      });
+      assert(upRes.status === 201, `Upload kit parts failed: ${upRes.status}`);
+      const uploadedParts = await upRes.json();
+      assert(uploadedParts.length === 2, 'Expected 2 uploaded parts');
+
+      const stRes = await apiReq(`/api/files/${uploadedParts[0].id}/print-status`, {
+        method: 'PUT',
+        session: adminSession,
+        body: { status: 'printed' }
+      });
+      assert(stRes.status === 200 && stRes.data.print_status === 'printed', 'Expected print_status=printed');
+
+      const listRes = await apiReq(`/api/models?search=${encodeURIComponent('Kit Checklist Test')}`, { session: adminSession });
+      const kitCard = (listRes.data.models || []).find(m => m.id === kitId);
+      assert(kitCard && kitCard.total_parts === 2 && kitCard.printed_parts === 1, `Expected 1/2 parts printed, got ${kitCard?.printed_parts}/${kitCard?.total_parts}`);
+
+      // 2. Smart Collection dynamically resolves matching models
+      const smartRes = await apiReq('/api/projects', {
+        method: 'POST',
+        session: adminSession,
+        body: { name: 'Smart Kit Finder', visibility: 'public', is_smart: true, smart_query: 'Kit Checklist Test' }
+      });
+      assert(smartRes.status === 201 && smartRes.data.is_smart === 1, `Expected smart collection created, got ${smartRes.status}`);
+      const smartDetail = await apiReq(`/api/projects/${smartRes.data.id}`, { session: adminSession });
+      assert(smartDetail.status === 200 && smartDetail.data.models.some(m => m.id === kitId), 'Expected Smart Collection to dynamically include matching model');
+
+      // 3. Import from URL rejects SSRF private/metadata URLs
+      const ssrf1 = await apiReq('/api/models/import', { method: 'POST', session: adminSession, body: { url: 'http://169.254.169.254/latest/meta-data' } });
+      assert(ssrf1.status === 400, `Expected 400 blocking cloud metadata SSRF, got ${ssrf1.status}`);
+      const ssrf2 = await apiReq('/api/models/import', { method: 'POST', session: adminSession, body: { url: 'http://127.0.0.1:3000/healthz' } });
+      assert(ssrf2.status === 400, `Expected 400 blocking localhost SSRF, got ${ssrf2.status}`);
+
+      // 4. Stats, Duplicates & Forgot-password generic response
+      const statsRes = await apiReq('/api/stats', { session: adminSession });
+      assert(statsRes.status === 200 && typeof statsRes.data.totalModels === 'number', 'Expected valid /api/stats response');
+
+      const dupRes = await apiReq('/api/system/duplicates', { session: adminSession });
+      assert(dupRes.status === 200 && dupRes.data.success === true, 'Expected valid /api/system/duplicates response');
     });
 
   } finally {

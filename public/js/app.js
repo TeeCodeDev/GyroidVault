@@ -35,6 +35,8 @@ const App = {
       }
     } catch (e) {}
 
+    const publicConfigPromise = API.getPublicConfig().catch(() => ({}));
+
     const savedUser = localStorage.getItem('pv_user');
     if (savedUser) {
       try { this.currentUser = JSON.parse(savedUser); } catch(e) { localStorage.removeItem('pv_user'); }
@@ -63,9 +65,7 @@ const App = {
       setTimeout(() => this.toast(ssoError, 'error'), 300);
     }
     
-    try {
-      this.publicConfig = await API.getPublicConfig();
-    } catch(e) { this.publicConfig = {}; }
+    this.publicConfig = (await publicConfigPromise) || {};
     this.applyFeatureToggles();
     if (!localStorage.getItem('gv_theme') && this.publicConfig && this.publicConfig.default_theme) {
       document.documentElement.setAttribute('data-theme', this.publicConfig.default_theme);
@@ -114,8 +114,7 @@ const App = {
       document.body.classList.add('sidebar-collapsed');
     }
 
-    await this.loadCache();
-    await this.loadViewMode();
+    await Promise.all([this.loadCache(), this.loadViewMode()]);
     this.renderSidebarCategories();
     this.renderSidebarCollections();
     this.checkUpdates();
@@ -276,12 +275,32 @@ const App = {
       return;
     }
     if (group) group.style.display = 'flex';
-    list.innerHTML = this.cache.categories.slice(0, 10).map(c => `
+    // Show the first SIDEBAR_CATEGORY_LIMIT categories; the rest can be expanded with "Show all".
+    // The expanded state is kept in localStorage.
+    const SIDEBAR_CATEGORY_LIMIT = 10;
+    const categories = this.cache.categories;
+    const expanded = localStorage.getItem('pv_sidebar_categories_expanded') === 'true';
+    const visible = expanded ? categories : categories.slice(0, SIDEBAR_CATEGORY_LIMIT);
+    let html = visible.map(c => `
       <a href="#/models?category=${c.id}" class="sidebar-sub-item" title="${c.name}">
         <span class="dot" style="background:${c.color || 'var(--accent-cyan)'}"></span>
         <span>${c.name}</span>
       </a>
     `).join('');
+    if (categories.length > SIDEBAR_CATEGORY_LIMIT) {
+      html += `
+        <button type="button" class="sidebar-sub-item sidebar-show-more" onclick="App.toggleSidebarCategories()" aria-expanded="${expanded}">
+          <span>${expanded ? 'Show less' : `Show all (${categories.length})`}</span>
+        </button>
+      `;
+    }
+    list.innerHTML = html;
+  },
+
+  toggleSidebarCategories() {
+    const expanded = localStorage.getItem('pv_sidebar_categories_expanded') === 'true';
+    localStorage.setItem('pv_sidebar_categories_expanded', String(!expanded));
+    this.renderSidebarCategories();
   },
 
   async renderSidebarCollections() {
@@ -494,19 +513,15 @@ const App = {
 
   async loadCache() {
     try {
-      const [cats, tags, mats] = await Promise.all([
-        API.getCategories(), API.getTags(), API.getMaterials()
+      // Only try to fetch users if logged in; they may lack permission, so ignore failures
+      const usersPromise = this.currentUser ? API.getUsers().catch(() => null) : Promise.resolve(null);
+      const [cats, tags, mats, users] = await Promise.all([
+        API.getCategories(), API.getTags(), API.getMaterials(), usersPromise
       ]);
       this.cache.categories = cats || [];
       this.cache.tags = tags || [];
       this.cache.materials = mats || [];
-      
-      // Only try to fetch users if logged in
-      if (this.currentUser) {
-        try {
-          this.cache.users = await API.getUsers();
-        } catch(e) { /* user might not have permissions, just ignore */ }
-      }
+      if (users) this.cache.users = users;
     } catch (e) { console.error('Cache load failed:', e); }
   },
 
@@ -2172,7 +2187,9 @@ const App = {
     const data = {
       name: fd.get('name'),
       description: fd.get('description'),
-      visibility: fd.get('visibility') || 'public'
+      visibility: fd.get('visibility') || 'public',
+      is_smart: fd.get('is_smart') === 'on',
+      smart_query: fd.get('smart_query') || ''
     };
     try {
       if (id) {
@@ -2385,8 +2402,10 @@ const App = {
     if (typeof Viewer !== 'undefined') Viewer.cleanup();
     this.el.innerHTML = '<div style="padding:40px;text-align:center"><div class="skeleton" style="width:200px;height:30px;margin:0 auto 20px"></div><div class="skeleton" style="width:100%;height:200px"></div></div>';
     try {
-      const model = await API.getModel(id);
-      const config = await API.getSystemSettings().catch(() => ({}));
+      const [model, config] = await Promise.all([
+        API.getModel(id),
+        API.getSystemSettings().catch(() => ({}))
+      ]);
       let printers = [];
       try { if (config.printers) printers = JSON.parse(config.printers); } catch(e){}
       const hasPrinters = printers.length > 0;
@@ -2400,7 +2419,7 @@ const App = {
         cadFiles[0];
 
       if (previewCadFile && typeof Viewer !== 'undefined') {
-        const stlUrl = `${previewCadFile.url || '/uploads/'+previewCadFile.filename}?t=${Date.now()}`;
+        const stlUrl = previewCadFile.url || '/uploads/'+previewCadFile.filename;
         setTimeout(async () => {
           const v = Viewer.create(`stl-viewer-${model.id}`, stlUrl, previewCadFile.file_type, {
             modelId: model.id,
@@ -3074,22 +3093,26 @@ const App = {
       return parseInt(c.value);
     });
     
-    const metaKeys = form.getAll('meta_keys[]');
-    const metaValues = form.getAll('meta_values[]');
-    const customMeta = {};
-    for (let i = 0; i < metaKeys.length; i++) {
-      if (metaKeys[i].trim()) customMeta[metaKeys[i].trim()] = metaValues[i].trim();
-    }
-    
     const data = {
       name: form.get('name'),
       description: form.get('description'),
       print_tips: form.get('print_tips'),
       source_url: form.get('source_url'),
       category_id: form.get('category_id') || null,
-      custom_meta: customMeta,
       tags,
     };
+
+    // Only send custom_meta if the form actually has custom metadata fields.
+    // Otherwise an empty object would overwrite metadata set via the API on every edit.
+    if (e.target.querySelector('#custom-meta-container')) {
+      const metaKeys = form.getAll('meta_keys[]');
+      const metaValues = form.getAll('meta_values[]');
+      const customMeta = {};
+      for (let i = 0; i < metaKeys.length; i++) {
+        if (metaKeys[i].trim()) customMeta[metaKeys[i].trim()] = metaValues[i].trim();
+      }
+      data.custom_meta = customMeta;
+    }
     
     if (form.has('parent_folder')) {
       data.parent_folder = form.get('parent_folder');
@@ -3324,6 +3347,25 @@ const App = {
       await API.sendToPrinter(fileId, printerId);
       this.toast('G-Code sent successfully to ' + printerName);
     } catch (err) { this.toast(err.message, 'error'); }
+  },
+
+  async toggleFilePrintStatus(fileId, nextStatus, modelId) {
+    try {
+      await API.updateFilePrintStatus(fileId, nextStatus);
+      this.toast(`Part marked as ${nextStatus}`);
+      this.renderModelDetail(modelId);
+    } catch (e) { this.toast(e.message, 'error'); }
+  },
+
+  openLightbox(encodedItems, startIndex = 0) {
+    try {
+      const items = JSON.parse(decodeURIComponent(encodedItems));
+      if (typeof Lightbox !== 'undefined') Lightbox.open(items, startIndex);
+    } catch (e) { console.error('Lightbox parse error:', e); }
+  },
+
+  openVideoPreview(url, title) {
+    if (typeof Lightbox !== 'undefined') Lightbox.openVideo(url, title);
   },
 
   // ── Prints ──

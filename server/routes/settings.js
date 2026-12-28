@@ -9,10 +9,27 @@ const restoreUpload = multer({ storage: multer.memoryStorage(), limits: { fileSi
 const { get, all, run, saveDb, initDatabase } = require('../database');
 const { DB_PATH, LIBRARY_PATH, UPLOADS_DIR } = require('../config');
 const { authenticate } = require('../middleware/auth');
+const { validateExternalUrl } = require('../middleware/security');
 const { getSettingBool, hashFileStream } = require('../utils/modelHelpers');
 const { getBlockedIPs, unblockIP } = require('../middleware/rateLimit');
 const { syncLibraryWithDisk, setupBackgroundScanner, setupBackgroundSync } = require('../services/backgroundTasks');
 const logger = require('../utils/logger');
+
+const ALLOWED_SYSTEM_SETTINGS = new Set([
+  'open_registration', 'require_login_to_view', 'private_instance', 'instance_url', 'library_view_mode',
+  'scan_zip_archives', 'scan_grouping_mode', 'auto_scan_interval', 'auto_sync_interval',
+  'auto_generate_thumbnail', 'default_landing_page', 'default_theme', 'default_accent',
+  'default_material_id', 'default_material', 'default_print_material', 'grid_density', 'card_density',
+  'show_card_format_badges', 'show_card_formats', 'show_card_file_count', 'show_card_size',
+  'show_card_print_status', 'printers', 'format_pills', 'enabled_format_pills', 'smart_collections',
+  'enable_categories', 'enable_collections', 'enable_tags', 'enable_favorites',
+  'enable_browse', 'enable_stats', 'enable_format_pills', 'enable_print_history',
+  'enable_sharing', 'enable_printers',
+  'oidc_enabled', 'oidc_issuer_url', 'oidc_client_id', 'oidc_client_secret',
+  'oidc_scopes', 'oidc_button_label', 'oidc_auto_create_user', 'oidc_default_role',
+  'oidc_admin_group', 'oidc_uploader_group', 'oidc_viewer_group', 'oidc_redirect_uri'
+]);
+const ALLOWED_SMTP_SETTINGS = new Set(['smtp_host', 'smtp_port', 'smtp_secure', 'smtp_user', 'smtp_pass', 'smtp_from']);
 
 // ─── PUBLIC CONFIG ──────────────────────────────────────────────────────────
 router.get('/system/public-config', (req, res) => {
@@ -79,14 +96,14 @@ router.get('/system/backup', authenticate, (req, res) => {
     const filename = `gyroidvault-backup-${dateStr}.zip`;
     const zipBuffer = zip.toBuffer();
 
-    logger.info(`[Backup] Admin user "${req.user.username}" generated backup archive (${zipBuffer.length} bytes)`);
+    logger.info('Backup', `Admin user "${req.user.username || req.user.id}" generated backup archive (${zipBuffer.length} bytes)`);
 
     res.setHeader('Content-Type', 'application/zip');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     res.setHeader('Content-Length', zipBuffer.length);
     res.send(zipBuffer);
   } catch (err) {
-    logger.error(`[Backup] Failed to generate backup: ${err.message}`);
+    logger.error('Backup', `Failed to generate backup: ${err.message}`);
     res.status(500).json({ error: 'Failed to generate backup archive' });
   }
 });
@@ -119,7 +136,7 @@ router.post('/system/restore', authenticate, restoreUpload.single('backup'), asy
       try {
         fs.copyFileSync(DB_PATH, DB_PATH + '.bak');
       } catch (err) {
-        logger.warn(`Failed to create .bak backup before restore: ${err.message}`);
+        logger.warn('Restore', `Failed to create .bak backup before restore: ${err.message}`);
       }
     }
 
@@ -144,10 +161,10 @@ router.post('/system/restore', authenticate, restoreUpload.single('backup'), asy
     // Re-initialize database connection with the new DB
     await initDatabase();
 
-    logger.info(`[Restore] Admin "${req.user.username}" successfully restored database and ${extractedUploadsCount} uploads from backup`);
+    logger.info('Restore', `Admin "${req.user.username || req.user.id}" successfully restored database and ${extractedUploadsCount} uploads from backup`);
     res.json({ success: true, message: 'Database and thumbnails restored successfully', uploadsRestored: extractedUploadsCount });
   } catch (err) {
-    logger.error(`[Restore] Failed to restore backup: ${err.message}`);
+    logger.error('Restore', `Failed to restore backup: ${err.message}`);
     res.status(500).json({ error: 'Failed to restore backup archive: ' + err.message });
   }
 });
@@ -175,7 +192,11 @@ router.post('/settings/system', authenticate, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });
   try {
     const config = req.body;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return res.status(400).json({ error: 'Invalid settings payload' });
+    }
     for (const [key, value] of Object.entries(config)) {
+      if (!ALLOWED_SYSTEM_SETTINGS.has(key)) continue;
       if (key === 'oidc_client_secret' && (value === '••••••••' || value === '')) {
         continue;
       }
@@ -314,11 +335,15 @@ router.post('/settings/smtp', authenticate, (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });
   try {
     const config = req.body;
+    if (!config || typeof config !== 'object' || Array.isArray(config)) {
+      return res.status(400).json({ error: 'Invalid SMTP settings payload' });
+    }
     for (const [key, value] of Object.entries(config)) {
+      if (!ALLOWED_SMTP_SETTINGS.has(key)) continue;
       if (key === 'smtp_pass' && (value === '••••••••' || value === '')) {
         continue; // Keep existing stored password when mask is submitted
       }
-      run('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', [key, value]);
+      run('INSERT OR REPLACE INTO system_settings (key, value) VALUES (?, ?)', [key, String(value)]);
     }
     res.json({ success: true });
   } catch (e) {
@@ -554,11 +579,13 @@ router.post('/settings/oidc/test', authenticate, async (req, res) => {
   if (req.user.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });
   try {
     const { issuer_url } = req.body;
-    const url = issuer_url || get('SELECT value FROM system_settings WHERE key = "oidc_issuer_url"')?.value;
-    if (!url) return res.status(400).json({ error: 'OIDC Issuer URL is required' });
+    const rawUrl = issuer_url || get('SELECT value FROM system_settings WHERE key = "oidc_issuer_url"')?.value;
+    if (!rawUrl) return res.status(400).json({ error: 'OIDC Issuer URL is required' });
+    const safeIssuer = validateExternalUrl(rawUrl, { allowPrivateNetwork: true });
+    if (!safeIssuer) return res.status(400).json({ error: 'Invalid or disallowed OIDC Issuer URL' });
 
     const oidc = require('../utils/oidc');
-    const endpoints = await oidc.discoverOidcEndpoints(url, true);
+    const endpoints = await oidc.discoverOidcEndpoints(safeIssuer, true);
     res.json({ success: true, endpoints });
   } catch (err) {
     console.error('OIDC Discovery test failed:', err);

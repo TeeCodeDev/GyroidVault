@@ -22,35 +22,38 @@ setInterval(() => {
 }, 60000);
 
 // ─── SSE TRANSPORT (GET /api/mcp/sse) ──────────────────────────────────────────
-router.get('/sse', (req, res) => {
+router.get('/sse', authenticate, (req, res) => {
   res.writeHead(200, {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache',
-    'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*'
+    'Connection': 'keep-alive'
   });
 
   const sessionId = crypto.randomBytes(16).toString('hex');
-  sseClients.set(sessionId, { res, lastSeen: Date.now() });
+  sseClients.set(sessionId, { res, userId: req.user.id, lastSeen: Date.now() });
 
-  logger.info(`[MCP] New SSE client connected: session=${sessionId}`);
+  logger.info('MCP', `New SSE client connected: session=${sessionId} user=${req.user.id}`);
 
   // Send initial endpoint event pointing to the message submission URL per MCP SSE spec
   res.write(`event: endpoint\ndata: /api/mcp/messages?sessionId=${sessionId}\n\n`);
 
   req.on('close', () => {
-    logger.info(`[MCP] SSE client disconnected: session=${sessionId}`);
+    logger.info('MCP', `SSE client disconnected: session=${sessionId}`);
     sseClients.delete(sessionId);
   });
 });
 
 // ─── MESSAGE POST (POST /api/mcp/messages) ────────────────────────────────────
-router.post('/messages', express.json(), async (req, res) => {
+router.post('/messages', authenticate, express.json(), async (req, res) => {
   const sessionId = req.query.sessionId;
   const client = sessionId ? sseClients.get(sessionId) : null;
 
+  if (client && client.userId !== req.user.id) {
+    return res.status(403).json({ jsonrpc: '2.0', error: { code: -32003, message: 'Forbidden: session belongs to another user' } });
+  }
+
   try {
-    const response = await handleMcpMessage(req.body);
+    const response = await handleMcpMessage(req.body, req.user);
 
     if (client) {
       client.lastSeen = Date.now();
@@ -61,18 +64,18 @@ router.post('/messages', express.json(), async (req, res) => {
     // If not connected via SSE, return direct JSON-RPC response
     res.json(response);
   } catch (err) {
-    logger.error(`[MCP] Error processing message: ${err.message}`);
+    logger.error('MCP', `Error processing message: ${err.message}`);
     res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: err.message } });
   }
 });
 
 // ─── DIRECT STATELESS POST (/api/mcp) ─────────────────────────────────────────
-router.post('/', express.json(), async (req, res) => {
+router.post('/', authenticate, express.json(), async (req, res) => {
   try {
-    const response = await handleMcpMessage(req.body);
+    const response = await handleMcpMessage(req.body, req.user);
     res.json(response);
   } catch (err) {
-    logger.error(`[MCP] Direct POST error: ${err.message}`);
+    logger.error('MCP', `Direct POST error: ${err.message}`);
     res.status(500).json({ jsonrpc: '2.0', error: { code: -32603, message: err.message } });
   }
 });

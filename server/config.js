@@ -41,6 +41,15 @@ const SYNC_BATCH_SIZE = 200;
 const SYNC_INTERVAL_MS = 3600000; // 1 hour default
 const DEFAULT_SYNC_INTERVAL_HOURS = process.env.SYNC_INTERVAL_HOURS !== undefined ? Number(process.env.SYNC_INTERVAL_HOURS) : 1;
 
+// Limits, Pagination & Database Persistence
+const MAX_UPLOAD_BYTES = 500 * 1024 * 1024;
+const MAX_3MF_CONVERT_BYTES = 300 * 1024 * 1024;
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
+const JWT_EXPIRY = process.env.JWT_EXPIRY || '30d';
+const DEFAULT_PAGE_LIMIT = 24;
+const DB_DEBOUNCE_MS = 1000;
+const DB_AUTOSAVE_INTERVAL_MS = 30000;
+
 // Security Checks
 if (isProduction && !process.env.JWT_SECRET) {
   console.warn('[Config] WARNING: Production environment detected without explicit JWT_SECRET. Secret will be persisted in database.');
@@ -56,5 +65,12 @@ module.exports = {
   LIBRARY_PATH,
   SYNC_BATCH_SIZE,
   SYNC_INTERVAL_MS,
-  DEFAULT_SYNC_INTERVAL_HOURS
+  DEFAULT_SYNC_INTERVAL_HOURS,
+  MAX_UPLOAD_BYTES,
+  MAX_3MF_CONVERT_BYTES,
+  RATE_LIMIT_WINDOW_MS,
+  JWT_EXPIRY,
+  DEFAULT_PAGE_LIMIT,
+  DB_DEBOUNCE_MS,
+  DB_AUTOSAVE_INTERVAL_MS
 };

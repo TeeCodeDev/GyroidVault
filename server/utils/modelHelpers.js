@@ -4,6 +4,7 @@ const fs = require('fs');
 const crypto = require('crypto');
 const { get, all, run, UPLOADS_DIR } = require('../database');
 const { LIBRARY_PATH } = require('../config');
+const logger = require('./logger');
 
 /**
  * Generates the public accessible URL for a given file record
@@ -58,17 +59,17 @@ function deleteModelInternal(id, deleteDisk = false) {
   for (const f of files) { 
     const p = path.join(UPLOADS_DIR, f.filename); 
     if (fs.existsSync(p)) {
-      try { fs.unlinkSync(p); } catch (err) {}
+      try { fs.unlinkSync(p); } catch (err) { logger.warn('ModelHelpers', `Failed to remove upload file "${p}": ${err.message}`); }
     }
     if (deleteDisk && f.library_path && fs.existsSync(f.library_path)) {
-      try { fs.unlinkSync(f.library_path); } catch (err) { console.error('Failed to delete physical file:', err); }
+      try { fs.unlinkSync(f.library_path); } catch (err) { logger.error('ModelHelpers', `Failed to delete physical file "${f.library_path}": ${err.message}`); }
     }
   }
   
   if (model.thumbnail) { 
     const p = path.join(UPLOADS_DIR, model.thumbnail); 
     if (fs.existsSync(p)) {
-      try { fs.unlinkSync(p); } catch (err) {}
+      try { fs.unlinkSync(p); } catch (err) { logger.warn('ModelHelpers', `Failed to remove thumbnail "${p}": ${err.message}`); }
     }
     if (deleteDisk && model.library_path) {
       let modelDir = model.library_path;
@@ -76,10 +77,12 @@ function deleteModelInternal(id, deleteDisk = false) {
         if (fs.existsSync(model.library_path) && fs.statSync(model.library_path).isFile()) {
           modelDir = path.dirname(model.library_path);
         }
-      } catch (e) {}
+      } catch (e) {
+        logger.debug('ModelHelpers', `Could not inspect model library path "${model.library_path}": ${e.message}`);
+      }
       const physicalThumb = path.join(modelDir, model.thumbnail);
       if (fs.existsSync(physicalThumb)) {
-        try { fs.unlinkSync(physicalThumb); } catch (err) { console.error('Failed to delete physical thumbnail:', err); }
+        try { fs.unlinkSync(physicalThumb); } catch (err) { logger.error('ModelHelpers', `Failed to delete physical thumbnail "${physicalThumb}": ${err.message}`); }
       }
     }
   }
@@ -91,7 +94,9 @@ function deleteModelInternal(id, deleteDisk = false) {
           fs.rmdirSync(model.library_path);
         }
       }
-    } catch (err) {}
+    } catch (err) {
+      logger.warn('ModelHelpers', `Could not remove empty directory "${model.library_path}": ${err.message}`);
+    }
   }
   // Explicitly remove child records in addition to FK cascade (#74)
   run('DELETE FROM files WHERE model_id=?', [id], true);

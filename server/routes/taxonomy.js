@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const { get, all, run } = require('../database');
 const { authenticate } = require('../middleware/auth');
 const { safeInt } = require('../middleware/security');
+const { validateBody, schemas } = require('../middleware/validate');
 const { getFileUrl } = require('../utils/modelHelpers');
 
 // ─── CATEGORIES ─────────────────────────────────────────────────────────────
@@ -115,7 +116,7 @@ router.delete('/materials/:id', authenticate, (req, res) => {
 });
 
 // ─── SHARES ─────────────────────────────────────────────────────────────────
-router.post('/shares', authenticate, (req, res) => {
+router.post('/shares', authenticate, validateBody(schemas.createShare), (req, res) => {
   try {
     const { model_id, expires_days } = req.body;
     const modelId = safeInt(model_id, 0);
@@ -169,8 +170,11 @@ router.get('/shares/:slug', (req, res) => {
 // ─── PRINT HISTORY DELETION ─────────────────────────────────────────────────
 router.delete('/prints/:id', authenticate, (req, res) => {
   try {
-    const p = get('SELECT * FROM print_history WHERE id=?', [Number(req.params.id)]);
+    const p = get('SELECT ph.*, m.user_id as model_owner FROM print_history ph JOIN models m ON ph.model_id = m.id WHERE ph.id=?', [Number(req.params.id)]);
     if (!p) return res.status(404).json({ error: 'Not found' });
+    if (req.user.role !== 'admin' && p.user_id !== req.user.id && p.model_owner !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     run('DELETE FROM print_history WHERE id=?', [p.id]);
     run("UPDATE models SET updated_at=datetime('now') WHERE id=?", [p.model_id]);
     res.json({ success: true });

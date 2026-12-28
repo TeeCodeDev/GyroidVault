@@ -208,6 +208,9 @@ const API = {
   deleteFile(id, deleteDisk = false) { 
     return this.request(`/api/files/${id}?deleteDisk=${deleteDisk}`, { method: 'DELETE' }); 
   },
+  updateFilePrintStatus(id, status) {
+    return this.request(`/api/files/${id}/print-status`, { method: 'PUT', body: JSON.stringify({ status }) });
+  },
 
   sendToPrinter(id, printerId) {
     return this.request(`/api/files/${id}/send-to-printer`, { method: 'POST', body: JSON.stringify({ printer_id: printerId }) });

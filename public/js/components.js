@@ -25,6 +25,24 @@ const UI = {
     return '';
   },
 
+  // URL-safe file name for "Open in slicer" links. Slicers such as Bambu Studio use the
+  // last URL segment as project/file name without decoding it, so only characters that
+  // never need percent-encoding are kept: umlauts are transliterated, accents dropped,
+  // spaces and other characters become "_".
+  slicerFileName(name, ext) {
+    let stem = String(name || '').normalize('NFC').replace(/\.[^.]+$/, '');
+    stem = stem
+      .replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue')
+      .replace(/Ä/g, 'Ae').replace(/Ö/g, 'Oe').replace(/Ü/g, 'Ue').replace(/ß/g, 'ss')
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^A-Za-z0-9._()-]+/g, '_')
+      .replace(/_+/g, '_')
+      .replace(/^[_.]+|[_.]+$/g, '')
+      .slice(0, 100)
+      .replace(/[_.]+$/, '');
+    return `${stem || 'model'}.${ext}`;
+  },
+
   // Gradient generator based on string hash
   gradient(str) {
     let h = 0;
@@ -163,7 +181,7 @@ const UI = {
     if (file.thumbnailUrl) {
       thumb = `<img src="${file.thumbnailUrl}" alt="${file.name}">`;
     } else if (is3D) {
-      thumb = `<div class="model-card-placeholder stl-thumb-target" data-stl-url="${file.url}?t=${Date.now()}" style="background:${this.gradient(file.name)};display:flex;align-items:center;justify-content:center"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:.4"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>`;
+      thumb = `<div class="model-card-placeholder stl-thumb-target" data-stl-url="${file.url}" style="background:${this.gradient(file.name)};display:flex;align-items:center;justify-content:center"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:.4"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>`;
     } else if (file.type === 'image') {
       thumb = `<img src="${file.url}" alt="${file.name}">`;
     } else if (isGcode) {
@@ -214,7 +232,7 @@ const UI = {
       thumb = `<img src="${thumbUrl}" alt="${m.name}">`;
     } else if (m.stl_file) {
       const stlUrl = m.stl_file.startsWith('/') ? m.stl_file : `/uploads/${m.stl_file}`;
-      thumb = `<div class="model-card-placeholder stl-thumb-target" data-stl-url="${stlUrl}?t=${Date.now()}" style="background:${this.gradient(m.name)};display:flex;align-items:center;justify-content:center"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:.35"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>`;
+      thumb = `<div class="model-card-placeholder stl-thumb-target" data-stl-url="${stlUrl}" style="background:${this.gradient(m.name)};display:flex;align-items:center;justify-content:center"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:.35"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>`;
     } else {
       thumb = `<div class="model-card-placeholder" style="background:${this.gradient(m.name)};display:flex;align-items:center;justify-content:center"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" style="opacity:.35"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg></div>`;
     }
@@ -249,6 +267,9 @@ const UI = {
     `;
 
     const versionBadge = m.version_count > 0 ? `<span class="badge" style="background:rgba(16,185,129,0.15);color:#10b981;border:1px solid rgba(16,185,129,0.3);font-size:0.65rem;padding:1px 5px" title="${m.version_count + 1} versions available">v${m.version_count + 1}</span>` : '';
+    const partProgress = (m.total_parts > 1 && m.printed_parts > 0)
+      ? `<span class="part-progress-pill" title="Kit parts printed">${m.printed_parts}/${m.total_parts} parts</span>`
+      : '';
 
     return `<div class="model-card ${isSelected ? 'selected' : ''}" onclick="App.handleModelCardClick(event, ${m.latest_version_id || m.id})" data-model-id="${m.id}">
       ${checkboxHtml}
@@ -258,7 +279,7 @@ const UI = {
           <div class="model-card-name" style="flex:1" title="${this.escapeHtml(m.name)}">${m.name}</div>
           ${plusBtn}
         </div>
-        <div class="model-card-meta">${cat} ${printed}</div>
+        <div class="model-card-meta">${cat} ${printed} ${partProgress}</div>
       </div>
       <div class="model-card-footer">
         <span class="model-card-file-count" style="font-size:.75rem;color:var(--text-muted)">${m.file_count || 0} files</span>
@@ -675,15 +696,23 @@ const UI = {
       const isPreview = Boolean(f.is_preview || f.id === model.preview_file_id);
       const is3D = f.file_type === 'stl' || f.file_type === '3mf' || f.file_type === 'step';
       const isImage = f.file_type === 'image';
+      const isVideo = f.file_type === 'video';
       const isGcode = f.file_type === 'gcode' || f.file_type === 'bgcode';
       const canBePreview = is3D || isImage;
+      const isPart = is3D || isGcode || f.file_type === 'obj';
+      const partStatus = f.print_status || 'pending';
+      const nextStatus = partStatus === 'pending' ? 'printed' : partStatus === 'printed' ? 'failed' : 'pending';
+      const partStatusLabel = partStatus === 'printed' ? '✓ Printed' : partStatus === 'failed' ? '✗ Failed' : '○ Pending';
 
+      // Use the real (URL-safe) file name instead of a fixed "model.<ext>", slicers show it as project name
+      const downloadName = UI.slicerFileName(f.original_name || f.filename, f.file_type);
+      const bambuName = UI.slicerFileName(f.original_name || f.filename, '3mf');
       const slicerLinks = {
-        'orcaslicer': { name: 'OrcaSlicer', url: `orcaslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'elegooslicer': { name: 'Elegoo Slicer', url: `elegooslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'crealityprint': { name: 'Creality Print', url: `crealityprintlink://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'cura': { name: 'Ultimaker Cura', url: `cura://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/model.' + f.file_type)}` },
-        'bambustudio': { name: 'Bambu Studio', url: `bambustudio://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/3mf/model.3mf')}` }
+        'orcaslicer': { name: 'OrcaSlicer', url: `orcaslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'elegooslicer': { name: 'Elegoo Slicer', url: `elegooslicer://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'crealityprint': { name: 'Creality Print', url: `crealityprintlink://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'cura': { name: 'Ultimaker Cura', url: `cura://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/download/' + downloadName)}` },
+        'bambustudio': { name: 'Bambu Studio', url: `bambustudio://open?file=${encodeURI(window.location.origin + '/api/files/' + f.id + '/3mf/' + bambuName)}` }
       };
       const pref = App.currentUser?.preferred_slicer;
 
@@ -722,7 +751,7 @@ const UI = {
         }
       }
 
-      const hasBottomBar = (canEdit && !isPreview && canBePreview) || is3D;
+      const hasBottomBar = (canEdit && !isPreview && canBePreview) || is3D || (canEdit && isPart);
 
       return `
       <div class="file-item-card" style="padding:10px 14px;border-bottom:1px solid var(--border);transition:background var(--transition)">
@@ -747,9 +776,10 @@ const UI = {
               </div>
             </div>
           </div>
-          <!-- Quick Actions: 3D Preview Eye, Download, Delete -->
+          <!-- Quick Actions: 3D Preview Eye, Video Play, Download, Delete -->
           <div style="display:flex;align-items:center;gap:5px;flex-shrink:0">
             ${(is3D || isGcode) ? `<button class="file-action-btn preview" onclick="event.stopPropagation();App.previewStl(${model.id},'${f.url || '/uploads/'+f.filename}', '${f.file_type}')" title="Preview 3D / G-Code"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg></button>` : ''}
+            ${isVideo ? `<button class="file-action-btn preview" onclick="event.stopPropagation();App.openVideoPreview('${f.url || '/uploads/'+f.filename}', '${(f.original_name || f.filename).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}')" title="Play Video"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg></button>` : ''}
             <a href="/api/files/${f.id}/download" class="file-action-btn" title="Download file"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></a>
             ${canEdit ? `<button class="file-action-btn delete" onclick="event.stopPropagation();App.confirmDeleteFile(${f.id},'${(f.original_name || f.filename).replace(/\\/g, '\\\\').replace(/'/g, "\\'")}',${model.id})" title="Delete file"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg></button>` : ''}
           </div>
@@ -759,6 +789,7 @@ const UI = {
         ${hasBottomBar ? `
         <div style="display:flex;align-items:center;gap:6px;margin-top:8px;padding-top:8px;border-top:1px dashed rgba(255,255,255,0.06);flex-wrap:wrap">
           ${(canEdit && !isPreview && canBePreview) ? `<button class="btn btn-ghost btn-xs" style="color:var(--text-secondary);font-size:0.7rem;border:1px solid var(--border);padding:3px 8px;border-radius:4px;display:inline-flex;align-items:center;gap:4px;transition:all var(--transition)" onclick="event.stopPropagation();App.setPreviewFile(${model.id}, ${f.id})" title="${isImage ? 'Set this image as model cover thumbnail' : 'Use this file as model 3D preview'}"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>${isImage ? 'Set as Cover' : 'Set as Preview'}</button>` : ''}
+          ${(canEdit && isPart) ? `<button type="button" class="part-status-btn status-${partStatus}" onclick="event.stopPropagation();App.toggleFilePrintStatus(${f.id}, '${nextStatus}', ${model.id})" title="Toggle part print status">${partStatusLabel}</button>` : ''}
           ${slicerBtnHtml}
         </div>` : ''}
       </div>`;
@@ -866,6 +897,21 @@ const UI = {
       <div class="detail-layout">
         <div>
           ${viewerHtml}
+          ${(() => {
+            const imgFiles = (model.files || []).filter(f => f.file_type === 'image');
+            if (!imgFiles.length) return '';
+            const galleryItems = imgFiles.map(img => ({ url: img.url || ('/uploads/' + img.filename), name: img.original_name || img.filename }));
+            const encodedGallery = encodeURIComponent(JSON.stringify(galleryItems));
+            return `
+            <div class="glass-panel" style="margin-bottom:24px">
+              <div class="panel-header"><div class="panel-title">Photo Gallery (${imgFiles.length})</div></div>
+              <div class="panel-body">
+                <div class="photo-gallery-strip">
+                  ${galleryItems.map((item, idx) => `<div class="photo-gallery-thumb" onclick="App.openLightbox('${encodedGallery}', ${idx})" title="${this.escapeHtml(item.name)}"><img src="${this.safeUrl(item.url)}" alt="${this.escapeHtml(item.name)}" loading="lazy"></div>`).join('')}
+                </div>
+              </div>
+            </div>`;
+          })()}
           ${model.description ? `
           <div class="glass-panel" style="margin-bottom:24px">
             <div class="panel-header"><div class="panel-title"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="vertical-align:middle;margin-right:6px"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>Description</div></div>
@@ -1050,9 +1096,11 @@ const UI = {
 
   // ── Log Print Form ──
   printForm(modelId, materials = []) {
-    const matOptions = materials.map(m =>
-      `<option value="${m.id}">${m.name}${m.is_preset ? '' : ' (custom)'}</option>`
-    ).join('');
+    const defaultMat = (typeof localStorage !== 'undefined' && localStorage.getItem('gv_default_material')) || 'PLA';
+    const matOptions = materials.map(m => {
+      const isSelected = m.name.toLowerCase() === defaultMat.toLowerCase() || String(m.id) === String(defaultMat);
+      return `<option value="${m.id}"${isSelected ? ' selected' : ''}>${m.name}${m.is_preset ? '' : ' (custom)'}</option>`;
+    }).join('');
 
     return `
       <form id="print-form" onsubmit="App.handlePrintSubmit(event,${modelId})">
@@ -2457,6 +2505,17 @@ const UI = {
             <option value="private" ${project?.visibility === 'private' ? 'selected' : ''}>Private (Only you can see this)</option>
           </select>
         </div>
+        ${!project ? `
+        <div class="form-group">
+          <label class="form-checkbox">
+            <input type="checkbox" name="is_smart" onchange="document.getElementById('smart-query-wrap').style.display=this.checked?'block':'none'">
+            Smart Collection (dynamic search filter)
+          </label>
+        </div>
+        <div class="form-group" id="smart-query-wrap" style="display:none">
+          <label>Smart Search Query</label>
+          <input type="text" name="smart_query" class="form-input" placeholder="e.g. tag:functional format:3mf">
+        </div>` : ''}
         <div style="margin-top:20px;display:flex;justify-content:flex-end;gap:8px">
           <button type="button" class="btn btn-secondary" onclick="App.closeModal()">Cancel</button>
           <button type="submit" class="btn btn-primary">${project ? 'Save' : 'Create'}</button>
@@ -2602,6 +2661,14 @@ const UI = {
 
   renderMarkdown(text) {
     if (!text) return '';
+    if (typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+      const rawHtml = marked.parse(String(text), { breaks: true, gfm: true });
+      const cleanHtml = DOMPurify.sanitize(rawHtml, {
+        ALLOWED_TAGS: ['h1','h2','h3','h4','h5','h6','p','br','strong','em','del','code','pre','blockquote','ul','ol','li','a','img','hr','table','thead','tbody','tr','th','td'],
+        ALLOWED_ATTR: ['href','src','alt','title','target','rel','loading']
+      });
+      return `<div class="markdown-body">${cleanHtml}</div>`;
+    }
     let escaped = String(text)
       .replace(/&/g, '&amp;')
       .replace(/</g, '&lt;')

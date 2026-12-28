@@ -63,9 +63,59 @@ function escapeHtml(str) {
     .replace(/'/g, '&#39;');
 }
 
+/**
+ * Validates an external URL against SSRF risks.
+ * Blocks non-HTTP(S) schemes, credentials in URLs, and cloud metadata / link-local hosts.
+ * When `allowPrivateNetwork` is false, also blocks loopback and RFC1918 private IPs.
+ */
+function validateExternalUrl(urlString, { allowPrivateNetwork = false } = {}) {
+  if (!urlString || typeof urlString !== 'string') return null;
+  let parsed;
+  try {
+    parsed = new URL(urlString.trim());
+  } catch {
+    return null;
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)) return null;
+  if (parsed.username || parsed.password) return null;
+
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return null;
+
+  // Always block cloud metadata & link-local (169.254.0.0/16, fe80::/10)
+  if (
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:') ||
+    host === '0.0.0.0'
+  ) {
+    return null;
+  }
+
+  if (!allowPrivateNetwork) {
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host === '::1' ||
+      host.startsWith('127.') ||
+      host.startsWith('10.') ||
+      host.startsWith('192.168.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+      host.startsWith('fc') ||
+      host.startsWith('fd')
+    ) {
+      return null;
+    }
+  }
+
+  return parsed.toString().replace(/\/+$/, '');
+}
+
 module.exports = {
   validatePathConfinement,
   safeInt,
   safeUrl,
-  escapeHtml
+  escapeHtml,
+  validateExternalUrl
 };

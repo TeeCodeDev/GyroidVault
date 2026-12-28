@@ -1,5 +1,9 @@
-﻿const { get, all } = require('../database');
+﻿const crypto = require('crypto');
+const { createRemoteJWKSet, jwtVerify } = require('jose');
+const { get, all } = require('../database');
 const { resolveBaseUrl } = require('./email');
+
+const jwksCache = new Map(); // jwks_uri -> RemoteJWKSet
 
 let discoveryCache = {
   issuerUrl: null,
@@ -138,10 +142,48 @@ function resolveUserRole(rawGroups, config) {
   return ['admin', 'uploader', 'viewer'].includes(defaultRole) ? defaultRole : 'uploader';
 }
 
+function generatePkcePair() {
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto.createHash('sha256').update(codeVerifier).digest('base64url');
+  return { codeVerifier, codeChallenge };
+}
+
+/**
+ * Cryptographically verifies an OIDC id_token against the provider's JWKS endpoint,
+ * validating issuer, audience, expiration, and nonce.
+ */
+async function verifyIdToken(idToken, endpoints, clientId, expectedNonce) {
+  if (!idToken || typeof idToken !== 'string') {
+    throw new Error('Missing id_token from Identity Provider');
+  }
+  if (!endpoints.jwks_uri) {
+    throw new Error('OIDC provider discovery document is missing jwks_uri for token verification');
+  }
+
+  let jwks = jwksCache.get(endpoints.jwks_uri);
+  if (!jwks) {
+    jwks = createRemoteJWKSet(new URL(endpoints.jwks_uri));
+    jwksCache.set(endpoints.jwks_uri, jwks);
+  }
+
+  const { payload } = await jwtVerify(idToken, jwks, {
+    issuer: endpoints.issuer,
+    audience: clientId
+  });
+
+  if (expectedNonce && payload.nonce !== expectedNonce) {
+    throw new Error('OIDC id_token nonce mismatch');
+  }
+
+  return payload;
+}
+
 module.exports = {
   getOidcConfig,
   discoverOidcEndpoints,
   getRedirectUri,
   parseJwtPayload,
-  resolveUserRole
+  resolveUserRole,
+  generatePkcePair,
+  verifyIdToken
 };

@@ -6,7 +6,38 @@ const path = require('path');
 const { get, all, run } = require('../database');
 const { LIBRARY_PATH } = require('../config');
 const { authenticate } = require('../middleware/auth');
+const { validatePathConfinement } = require('../middleware/security');
 const { getThumbUrl } = require('../utils/modelHelpers');
+
+// Builds a WHERE condition that matches a library entry and everything inside it:
+// the path itself, children ("<path>/...") and virtual archive entries ("<zip>::<entry>").
+// A plain `LIKE '<path>%'` also matched siblings such as "Horse Fred" for "Horse",
+// was case-insensitive and treated % and _ in folder names as wildcards (Issue #98).
+function trimTrailingSep(absPath) {
+  return absPath.length > 1 ? absPath.replace(/[\\/]+$/, '') : absPath;
+}
+
+function pathScope(absPath, column = 'library_path') {
+  const base = trimTrailingSep(absPath);
+  const prefixes = [...new Set([path.sep, '/'])].map(sep => base + sep);
+  prefixes.push(base + '::');
+  const conditions = [`${column} = ?`, ...prefixes.map(() => `substr(${column}, 1, length(?)) = ?`)];
+  return {
+    sql: `(${conditions.join(' OR ')})`,
+    params: [base, ...prefixes.flatMap(prefix => [prefix, prefix])]
+  };
+}
+
+// Rewrites library_path of an entry and its contents from srcAbs to targetAbs (Issue #98).
+// Only the leading part is replaced; REPLACE() rewrote every occurrence in the path.
+function moveLibraryPaths(srcAbs, targetAbs) {
+  const src = trimTrailingSep(srcAbs);
+  const target = trimTrailingSep(targetAbs);
+  for (const table of ['files', 'models']) {
+    const scope = pathScope(src);
+    run(`UPDATE ${table} SET library_path = ? || substr(library_path, length(?) + 1) WHERE ${scope.sql}`, [target, src, ...scope.params]);
+  }
+}
 
 // ─── POST /api/browse/move ───────────────────────────────────────────────────
 router.post('/move', authenticate, (req, res) => {
@@ -15,18 +46,17 @@ router.post('/move', authenticate, (req, res) => {
     const { source, target } = req.body;
     if (!source || !target) return res.status(400).json({ error: 'Missing source or target' });
     
-    const srcAbs = path.join(LIBRARY_PATH, source);
-    const targetAbs = path.join(LIBRARY_PATH, target, path.basename(source));
+    const srcAbs = validatePathConfinement(LIBRARY_PATH, source);
+    const targetParent = validatePathConfinement(LIBRARY_PATH, target);
+    const targetAbs = targetParent ? validatePathConfinement(targetParent, path.basename(source)) : null;
     
-    if (!srcAbs.startsWith(path.resolve(LIBRARY_PATH)) || !targetAbs.startsWith(path.resolve(LIBRARY_PATH))) {
+    if (!srcAbs || !targetAbs) {
       return res.status(403).json({ error: 'Access denied' });
     }
     
     fs.renameSync(srcAbs, targetAbs);
     
-    const likePattern = srcAbs + '%';
-    run('UPDATE files SET library_path = REPLACE(library_path, ?, ?) WHERE library_path LIKE ?', [srcAbs, targetAbs, likePattern]);
-    run('UPDATE models SET library_path = REPLACE(library_path, ?, ?) WHERE library_path LIKE ?', [srcAbs, targetAbs, likePattern]);
+    moveLibraryPaths(srcAbs, targetAbs);
     
     res.json({ success: true });
   } catch (e) {
@@ -42,9 +72,10 @@ router.post('/mkdir', authenticate, (req, res) => {
     const { parentPath, folderName } = req.body;
     if (!folderName) return res.status(400).json({ error: 'Missing folder name' });
     
-    const fullPath = path.join(LIBRARY_PATH, parentPath || '', folderName);
+    const parentAbs = validatePathConfinement(LIBRARY_PATH, parentPath || '');
+    const fullPath = parentAbs ? validatePathConfinement(parentAbs, folderName) : null;
     
-    if (!fullPath.startsWith(path.resolve(LIBRARY_PATH))) {
+    if (!fullPath) {
       return res.status(403).json({ error: 'Access denied' });
     }
     
@@ -64,21 +95,22 @@ router.post('/bulk-move', authenticate, (req, res) => {
     const { paths, target } = req.body;
     if (!Array.isArray(paths) || typeof target !== 'string') return res.status(400).json({ error: 'Missing paths or target' });
 
+    const targetParent = validatePathConfinement(LIBRARY_PATH, target);
+    if (!targetParent) return res.status(403).json({ error: 'Access denied' });
+
     for (const source of paths) {
-      const srcAbs = path.join(LIBRARY_PATH, source);
-      const targetAbs = path.join(LIBRARY_PATH, target, path.basename(source));
+      const srcAbs = validatePathConfinement(LIBRARY_PATH, source);
+      const targetAbs = srcAbs ? validatePathConfinement(targetParent, path.basename(source)) : null;
       
-      if (!srcAbs.startsWith(path.resolve(LIBRARY_PATH)) || !targetAbs.startsWith(path.resolve(LIBRARY_PATH))) {
+      if (!srcAbs || !targetAbs) {
         return res.status(403).json({ error: 'Access denied' });
       }
 
-      if (fs.existsSync(srcAbs)) {
-        fs.renameSync(srcAbs, targetAbs);
-      }
+      // Only update the DB if something was actually moved on disk (Issue #98)
+      if (!fs.existsSync(srcAbs)) continue;
+      fs.renameSync(srcAbs, targetAbs);
       
-      const likePattern = srcAbs + '%';
-      run('UPDATE files SET library_path = REPLACE(library_path, ?, ?) WHERE library_path LIKE ?', [srcAbs, targetAbs, likePattern]);
-      run('UPDATE models SET library_path = REPLACE(library_path, ?, ?) WHERE library_path LIKE ?', [srcAbs, targetAbs, likePattern]);
+      moveLibraryPaths(srcAbs, targetAbs);
     }
     
     res.json({ success: true });
@@ -96,8 +128,8 @@ router.post('/bulk-delete', authenticate, (req, res) => {
     if (!Array.isArray(paths)) return res.status(400).json({ error: 'Missing paths' });
 
     for (const source of paths) {
-      const absPath = path.join(LIBRARY_PATH, source);
-      if (!absPath.startsWith(path.resolve(LIBRARY_PATH))) {
+      const absPath = validatePathConfinement(LIBRARY_PATH, source);
+      if (!absPath) {
         return res.status(403).json({ error: 'Access denied' });
       }
       
@@ -105,11 +137,11 @@ router.post('/bulk-delete', authenticate, (req, res) => {
         fs.rmSync(absPath, { recursive: true, force: true });
       }
       
-      const likePattern = absPath + '%';
-      const matchingModels = all('SELECT DISTINCT model_id FROM files WHERE library_path LIKE ?', [likePattern]);
+      const scope = pathScope(absPath);
+      const matchingModels = all(`SELECT DISTINCT model_id FROM files WHERE ${scope.sql}`, scope.params);
       
-      run('DELETE FROM files WHERE library_path LIKE ?', [likePattern]);
-      run('DELETE FROM models WHERE library_path LIKE ?', [likePattern]);
+      run(`DELETE FROM files WHERE ${scope.sql}`, scope.params);
+      run(`DELETE FROM models WHERE ${scope.sql}`, scope.params);
 
       for (const row of matchingModels) {
         if (row.model_id) {
@@ -137,18 +169,18 @@ router.post('/bulk-tag', authenticate, (req, res) => {
     const modelIds = new Set();
 
     for (const source of paths) {
-      const absPath = path.join(LIBRARY_PATH, source);
-      if (!absPath.startsWith(path.resolve(LIBRARY_PATH))) {
+      const absPath = validatePathConfinement(LIBRARY_PATH, source);
+      if (!absPath) {
         return res.status(403).json({ error: 'Access denied' });
       }
-      const likePattern = absPath + '%';
+      const scope = pathScope(absPath);
       
-      const filesModels = all('SELECT DISTINCT model_id FROM files WHERE library_path LIKE ?', [likePattern]);
+      const filesModels = all(`SELECT DISTINCT model_id FROM files WHERE ${scope.sql}`, scope.params);
       for (const row of filesModels) {
         if (row.model_id) modelIds.add(row.model_id);
       }
       
-      const mainModels = all('SELECT id FROM models WHERE library_path LIKE ?', [likePattern]);
+      const mainModels = all(`SELECT id FROM models WHERE ${scope.sql}`, scope.params);
       for (const row of mainModels) {
         modelIds.add(row.id);
       }
@@ -195,18 +227,18 @@ router.post('/bulk-category', authenticate, (req, res) => {
     const modelIds = new Set();
 
     for (const source of paths) {
-      const absPath = path.join(LIBRARY_PATH, source);
-      if (!absPath.startsWith(path.resolve(LIBRARY_PATH))) {
+      const absPath = validatePathConfinement(LIBRARY_PATH, source);
+      if (!absPath) {
         return res.status(403).json({ error: 'Access denied' });
       }
-      const likePattern = absPath + '%';
+      const scope = pathScope(absPath);
 
-      const filesModels = all('SELECT DISTINCT model_id FROM files WHERE library_path LIKE ?', [likePattern]);
+      const filesModels = all(`SELECT DISTINCT model_id FROM files WHERE ${scope.sql}`, scope.params);
       for (const row of filesModels) {
         if (row.model_id) modelIds.add(row.model_id);
       }
 
-      const mainModels = all('SELECT id FROM models WHERE library_path LIKE ?', [likePattern]);
+      const mainModels = all(`SELECT id FROM models WHERE ${scope.sql}`, scope.params);
       for (const row of mainModels) {
         modelIds.add(row.id);
       }
@@ -227,10 +259,10 @@ router.post('/bulk-category', authenticate, (req, res) => {
 router.get('/', authenticate, (req, res) => {
   try {
     const reqPath = req.query.path || '';
-    const fullPath = path.resolve(LIBRARY_PATH, reqPath);
+    const fullPath = validatePathConfinement(LIBRARY_PATH, reqPath);
     
     // Security: make sure we stay inside LIBRARY_PATH
-    if (!fullPath.startsWith(path.resolve(LIBRARY_PATH))) {
+    if (!fullPath) {
       return res.status(403).json({ error: 'Access denied' });
     }
     

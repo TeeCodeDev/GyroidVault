@@ -48,6 +48,17 @@ function authenticate(req, res, next) {
   try {
     const secret = getJwtSecret();
     const decoded = jwt.verify(token, secret);
+
+    // If token carries a jti (API key), verify it has not been revoked or expired in DB
+    if (decoded.jti) {
+      const keyRow = get("SELECT id, revoked_at, expires_at FROM api_keys WHERE jti = ?", [decoded.jti]);
+      if (!keyRow || keyRow.revoked_at) {
+        return res.status(401).json({ error: 'API key has been revoked' });
+      }
+      if (keyRow.expires_at && new Date(keyRow.expires_at).getTime() <= Date.now()) {
+        return res.status(401).json({ error: 'API key has expired' });
+      }
+    }
     
     // CSRF protection for state-changing methods (skip if using API token)
     if (!isApiToken && ['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) {
@@ -59,9 +70,10 @@ function authenticate(req, res, next) {
     
     req.user = decoded;
 
-    // Viewers cannot modify state
+    // Viewers cannot modify state (except their own profile / logout)
+    const fullPath = (req.baseUrl || '') + req.path;
     if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method) && req.user.role === 'viewer') {
-      if (!req.path.startsWith('/api/auth/profile') && !req.path.startsWith('/api/auth/logout')) {
+      if (!fullPath.startsWith('/api/auth/profile') && !fullPath.startsWith('/api/auth/logout')) {
         return res.status(403).json({ error: 'Viewer accounts cannot modify data' });
       }
     }

@@ -1,6 +1,8 @@
 const multer = require('multer');
 const path = require('path');
 const crypto = require('crypto');
+const { MAX_UPLOAD_BYTES } = require('../config');
+const { ALLOWED_EXTENSIONS, getFileType } = require('../utils/fileTypes');
 
 // UPLOADS_DIR will be set after database init
 let UPLOADS_DIR = path.join(__dirname, '..', 'data', 'uploads');
@@ -15,8 +17,6 @@ const storage = multer.diskStorage({
     cb(null, uniqueName);
   }
 });
-
-const ALLOWED_EXTENSIONS = ['.stl', '.gcode', '.bgcode', '.3mf', '.obj', '.step', '.stp', '.f3d', '.scad', '.png', '.jpg', '.jpeg', '.gif', '.webp', '.pdf', '.txt', '.md', '.zip'];
 
 const fileFilter = (req, file, cb) => {
   const ext = path.extname(file.originalname).toLowerCase();
@@ -35,18 +35,7 @@ const fileFilter = (req, file, cb) => {
   }
 };
 
-const getFileType = (filename) => {
-  const ext = path.extname(filename).toLowerCase();
-  const typeMap = {
-    '.stl': 'stl', '.gcode': 'gcode', '.bgcode': 'gcode', '.3mf': '3mf', '.obj': 'obj',
-    '.step': 'step', '.stp': 'step', '.f3d': 'f3d', '.scad': 'scad', '.zip': 'zip',
-    '.png': 'image', '.jpg': 'image', '.jpeg': 'image', '.gif': 'image', '.webp': 'image',
-    '.pdf': 'document', '.txt': 'document', '.md': 'document'
-  };
-  return typeMap[ext] || 'other';
-};
-
-const upload = multer({ storage, fileFilter, limits: { fileSize: 500 * 1024 * 1024 } });
+const upload = multer({ storage, fileFilter, limits: { fileSize: MAX_UPLOAD_BYTES } });
 
 function setUploadsDir(dir) { UPLOADS_DIR = dir; }
 

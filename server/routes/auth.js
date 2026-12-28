@@ -3,12 +3,13 @@ const router = express.Router();
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const crypto = require('crypto');
-const { get, run } = require('../database');
+const { get, all, run } = require('../database');
 const { authenticate, getJwtSecret } = require('../middleware/auth');
-const { authLimiter, loginLimiter } = require('../middleware/rateLimit');
+const { authLimiter, loginLimiter, trackFailedLogin, checkBlockedIP } = require('../middleware/rateLimit');
 const { getSettingBool } = require('../utils/modelHelpers');
+const { validateBody, schemas } = require('../middleware/validate');
 
-router.post('/register', authLimiter, async (req, res) => {
+router.post('/register', authLimiter, validateBody(schemas.register), async (req, res) => {
   try {
     const { username, password, email, invite_token } = req.body;
     if (!username || !password || !email) return res.status(400).json({ error: 'Missing fields' });
@@ -76,7 +77,7 @@ router.post('/invite', authenticate, async (req, res) => {
   }
 });
 
-router.post('/login', loginLimiter, async (req, res) => {
+router.post('/login', checkBlockedIP, loginLimiter, validateBody(schemas.login), async (req, res) => {
   try {
     const { username, password } = req.body;
     if (!username || !password) return res.status(400).json({ error: 'Missing credentials' });
@@ -84,11 +85,12 @@ router.post('/login', loginLimiter, async (req, res) => {
     const identifier = String(username).trim();
     const user = get('SELECT * FROM users WHERE LOWER(username) = LOWER(?) OR LOWER(email) = LOWER(?)', [identifier, identifier]);
     if (!user || !(await bcrypt.compare(password, user.password_hash))) {
+      trackFailedLogin(req.ip || req.connection?.remoteAddress);
       return res.status(401).json({ error: 'Invalid credentials' });
     }
     
     const csrfToken = crypto.randomBytes(32).toString('hex');
-    const token = jwt.sign({ id: user.id, role: user.role, csrfToken }, getJwtSecret(), { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, username: user.username, role: user.role, csrfToken }, getJwtSecret(), { expiresIn: '30d' });
     
     res.cookie('pv_token', token, { 
       httpOnly: true, 
@@ -138,14 +140,57 @@ router.put('/profile', authenticate, async (req, res) => {
 
 router.post('/api-key', authenticate, (req, res) => {
   try {
-    const token = jwt.sign(
-      { id: req.user.id, username: req.user.username, role: req.user.role },
-      getJwtSecret()
+    const name = String(req.body?.name || 'API Key').trim().slice(0, 64) || 'API Key';
+    const rawDays = Number(req.body?.expires_days);
+    const expiresDays = (!isNaN(rawDays) && rawDays >= 1 && rawDays <= 3650) ? Math.floor(rawDays) : 365;
+    const jti = crypto.randomBytes(16).toString('hex');
+    const expiresAt = new Date(Date.now() + expiresDays * 24 * 60 * 60 * 1000).toISOString();
+
+    const userRow = get('SELECT username, role FROM users WHERE id = ?', [req.user.id]);
+    const username = userRow?.username || req.user.username;
+    const role = userRow?.role || req.user.role;
+
+    run(
+      'INSERT INTO api_keys (user_id, name, jti, expires_at) VALUES (?, ?, ?, ?)',
+      [req.user.id, name, jti, expiresAt]
     );
-    res.json({ api_key: token });
+
+    const token = jwt.sign(
+      { id: req.user.id, username, role, jti },
+      getJwtSecret(),
+      { expiresIn: `${expiresDays}d` }
+    );
+    res.json({ api_key: token, jti, name, expires_at: expiresAt });
   } catch (e) {
     console.error(e);
     res.status(500).json({ error: 'Failed to generate API Key' });
+  }
+});
+
+router.get('/api-keys', authenticate, (req, res) => {
+  try {
+    const keys = all(
+      'SELECT id, name, jti, expires_at, revoked_at, created_at FROM api_keys WHERE user_id = ? ORDER BY created_at DESC',
+      [req.user.id]
+    );
+    res.json(keys);
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to fetch API keys' });
+  }
+});
+
+router.delete('/api-keys/:id', authenticate, (req, res) => {
+  try {
+    const keyId = Number(req.params.id);
+    const key = get('SELECT id, user_id FROM api_keys WHERE id = ?', [keyId]);
+    if (!key) return res.status(404).json({ error: 'API key not found' });
+    if (req.user.role !== 'admin' && key.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    run("UPDATE api_keys SET revoked_at = datetime('now') WHERE id = ?", [keyId]);
+    res.json({ success: true });
+  } catch (e) {
+    res.status(500).json({ error: 'Failed to revoke API key' });
   }
 });
 
@@ -200,6 +245,7 @@ router.get('/oidc/login', authLimiter, async (req, res) => {
 
     const state = crypto.randomBytes(24).toString('hex');
     const nonce = crypto.randomBytes(24).toString('hex');
+    const { codeVerifier, codeChallenge } = oidc.generatePkcePair();
 
     const redirectUri = oidc.getRedirectUri(req, config.oidc_redirect_uri);
     const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
@@ -216,6 +262,12 @@ router.get('/oidc/login', authLimiter, async (req, res) => {
       sameSite: 'lax',
       maxAge: 10 * 60 * 1000
     });
+    res.cookie('oidc_verifier', codeVerifier, {
+      httpOnly: true,
+      secure: isHttps,
+      sameSite: 'lax',
+      maxAge: 10 * 60 * 1000
+    });
 
     const authUrl = new URL(endpoints.authorization_endpoint);
     authUrl.searchParams.set('response_type', 'code');
@@ -224,6 +276,8 @@ router.get('/oidc/login', authLimiter, async (req, res) => {
     authUrl.searchParams.set('scope', config.oidc_scopes || 'openid profile email groups');
     authUrl.searchParams.set('state', state);
     authUrl.searchParams.set('nonce', nonce);
+    authUrl.searchParams.set('code_challenge', codeChallenge);
+    authUrl.searchParams.set('code_challenge_method', 'S256');
 
     res.redirect(authUrl.toString());
   } catch (err) {
@@ -237,6 +291,7 @@ router.get('/oidc/callback', authLimiter, async (req, res) => {
   const clearOidcCookies = () => {
     res.clearCookie('oidc_state');
     res.clearCookie('oidc_nonce');
+    res.clearCookie('oidc_verifier');
   };
 
   try {
@@ -283,6 +338,9 @@ router.get('/oidc/callback', authLimiter, async (req, res) => {
     if (config.oidc_client_secret) {
       tokenParams.set('client_secret', config.oidc_client_secret);
     }
+    if (req.cookies.oidc_verifier) {
+      tokenParams.set('code_verifier', req.cookies.oidc_verifier);
+    }
 
     const tokenHeaders = {
       'Content-Type': 'application/x-www-form-urlencoded',
@@ -308,7 +366,12 @@ router.get('/oidc/callback', authLimiter, async (req, res) => {
     }
 
     const tokenData = await tokenRes.json();
-    const idClaims = oidc.parseJwtPayload(tokenData.id_token);
+    const expectedNonce = req.cookies.oidc_nonce;
+    if (!expectedNonce) {
+      clearOidcCookies();
+      return res.redirect('/?error=sso_failed&message=' + encodeURIComponent('Missing OIDC nonce cookie'));
+    }
+    const idClaims = await oidc.verifyIdToken(tokenData.id_token, endpoints, config.oidc_client_id, expectedNonce);
 
     let userinfo = {};
     if (endpoints.userinfo_endpoint && tokenData.access_token) {
@@ -392,7 +455,7 @@ router.get('/oidc/callback', authLimiter, async (req, res) => {
     clearOidcCookies();
 
     const csrfToken = crypto.randomBytes(32).toString('hex');
-    const token = jwt.sign({ id: user.id, role: user.role, csrfToken }, getJwtSecret(), { expiresIn: '30d' });
+    const token = jwt.sign({ id: user.id, username: user.username, role: user.role, csrfToken }, getJwtSecret(), { expiresIn: '30d' });
 
     res.cookie('pv_token', token, {
       httpOnly: true,

@@ -7,6 +7,7 @@ const { get, all, run } = require('../database');
 const { UPLOADS_DIR } = require('../config');
 const { authenticate } = require('../middleware/auth');
 const { heavyLimiter } = require('../middleware/rateLimit');
+const { validateBody, schemas } = require('../middleware/validate');
 const { getFileUrl } = require('../utils/modelHelpers');
 
 // ─── GET /api/projects ────────────────────────────────────────────────────────
@@ -57,6 +58,20 @@ router.get('/:id', authenticate, (req, res) => {
     if (project.visibility === 'private' && req.user.role !== 'admin' && project.user_id !== req.user.id) {
       return res.status(403).json({ error: 'Forbidden: Private project' });
     }
+    if (project.is_smart && project.smart_query) {
+      const { listModels } = require('../services/modelQueryService');
+      const result = listModels({ search: project.smart_query, limit: 100 }, req.user);
+      project.models = result.models.map(m => ({
+        ...m,
+        thumbnail_url: m.thumbnail,
+        stl_url: m.stl_file
+      }));
+      project.total_files = project.models.reduce((acc, m) => acc + (m.file_count || 0), 0);
+      project.total_size = 0;
+      project.file_types = [...new Set(project.models.flatMap(m => m.file_types || []))];
+      return res.json(project);
+    }
+
     project.models = all(`
       SELECT m.*, c.name as category_name, c.color as category_color,
       (SELECT COUNT(*) FROM files WHERE model_id=m.id) as file_count,
@@ -116,13 +131,19 @@ router.get('/:id', authenticate, (req, res) => {
 });
 
 // ─── POST /api/projects ───────────────────────────────────────────────────────
-router.post('/', authenticate, (req, res) => {
+router.post('/', authenticate, validateBody(schemas.createProject), (req, res) => {
   try {
-    const { name, description, visibility } = req.body;
+    const { name, description, visibility, is_smart, smart_query } = req.body;
     if (!name) return res.status(400).json({ error: 'Name is required' });
     const vis = visibility === 'private' ? 'private' : 'public';
-    const r = run('INSERT INTO projects (name, description, user_id, visibility) VALUES (?, ?, ?, ?)', [name, description||'', req.user.id, vis]);
-    res.status(201).json({ id: r.lastId, name, description, visibility: vis });
+    const isSmartInt = is_smart ? 1 : 0;
+    const cleanQuery = isSmartInt ? String(smart_query || '').trim() : null;
+    if (isSmartInt && !cleanQuery) {
+      return res.status(400).json({ error: 'Smart collection requires a search query' });
+    }
+    const r = run('INSERT INTO projects (name, description, user_id, visibility, is_smart, smart_query) VALUES (?, ?, ?, ?, ?, ?)',
+      [name, description || '', req.user.id, vis, isSmartInt, cleanQuery]);
+    res.status(201).json({ id: r.lastId, name, description, visibility: vis, is_smart: isSmartInt, smart_query: cleanQuery });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to create project' }); }
 });
 
@@ -207,8 +228,14 @@ router.post('/bulk-visibility', authenticate, (req, res) => {
 // ─── POST /api/projects/:id/models ────────────────────────────────────────────
 router.post('/:id/models', authenticate, (req, res) => {
   try {
+    const projectId = Number(req.params.id);
+    const project = get('SELECT id, user_id, visibility FROM projects WHERE id=?', [projectId]);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (req.user.role !== 'admin' && project.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     const { model_id } = req.body;
-    run('INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)', [Number(req.params.id), Number(model_id)]);
+    run('INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)', [projectId, Number(model_id)]);
     res.json({ success: true });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to add model to project' }); }
 });
@@ -219,6 +246,11 @@ router.post('/:id/models/bulk', authenticate, (req, res) => {
     const { model_ids } = req.body;
     if (!Array.isArray(model_ids)) return res.status(400).json({ error: 'model_ids array required' });
     const projectId = Number(req.params.id);
+    const project = get('SELECT id, user_id FROM projects WHERE id=?', [projectId]);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (req.user.role !== 'admin' && project.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     for (const mid of model_ids) {
       run('INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)', [projectId, Number(mid)]);
     }
@@ -232,6 +264,11 @@ router.post('/:id/models/bulk-remove', authenticate, (req, res) => {
     const { model_ids } = req.body;
     if (!Array.isArray(model_ids)) return res.status(400).json({ error: 'model_ids array required' });
     const projectId = Number(req.params.id);
+    const project = get('SELECT id, user_id FROM projects WHERE id=?', [projectId]);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (req.user.role !== 'admin' && project.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
     for (const mid of model_ids) {
       run('DELETE FROM project_models WHERE project_id=? AND model_id=?', [projectId, Number(mid)]);
     }
@@ -242,7 +279,13 @@ router.post('/:id/models/bulk-remove', authenticate, (req, res) => {
 // ─── DELETE /api/projects/:id/models/:modelId ─────────────────────────────────
 router.delete('/:id/models/:modelId', authenticate, (req, res) => {
   try {
-    run('DELETE FROM project_models WHERE project_id=? AND model_id=?', [Number(req.params.id), Number(req.params.modelId)]);
+    const projectId = Number(req.params.id);
+    const project = get('SELECT id, user_id FROM projects WHERE id=?', [projectId]);
+    if (!project) return res.status(404).json({ error: 'Project not found' });
+    if (req.user.role !== 'admin' && project.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    run('DELETE FROM project_models WHERE project_id=? AND model_id=?', [projectId, Number(req.params.modelId)]);
     res.json({ success: true });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to remove model from project' }); }
 });

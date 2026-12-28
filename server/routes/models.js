@@ -7,232 +7,14 @@ const { get, all, run } = require('../database');
 const { LIBRARY_PATH, UPLOADS_DIR } = require('../config');
 const { authenticate, requireUploader } = require('../middleware/auth');
 const { upload, getFileType } = require('../middleware/upload');
-const { validatePathConfinement, safeUrl } = require('../middleware/security');
+const { validatePathConfinement, safeUrl, validateExternalUrl } = require('../middleware/security');
 const { getFileUrl, getThumbUrl, deleteModelInternal, getZipEntryBuffer, getSettingBool } = require('../utils/modelHelpers');
+const { listModels } = require('../services/modelQueryService');
 
 // ─── GET /api/models ──────────────────────────────────────────────────────────
 router.get('/', (req, res) => {
   try {
-    const { search, category, tag, format, user, printed, sort = 'updated', order, project_id, page = 1, limit = 24 } = req.query;
-    const needsFileCountSort = sort === 'files';
-    const needsPrintCountSort = sort === 'prints';
-    let query = `SELECT m.*, c.name as category_name, c.color as category_color, u.username as uploader_name,
-      (SELECT id FROM models WHERE parent_id=m.id ORDER BY created_at DESC, id DESC LIMIT 1) as latest_version_id,
-      (SELECT COUNT(*) FROM models WHERE parent_id=m.id) as version_count
-      ${needsFileCountSort ? ',(SELECT COUNT(*) FROM files WHERE model_id=m.id) as file_count' : ''}
-      ${needsPrintCountSort ? ',(SELECT COUNT(*) FROM print_history WHERE model_id=m.id) as print_count' : ''}
-      FROM models m
-      LEFT JOIN categories c ON m.category_id=c.id
-      LEFT JOIN users u ON m.user_id=u.id`;
-    
-    const conds = [], params = [];
-    
-    // Filter out versions in main view
-    if (!project_id) {
-      conds.push("m.parent_id IS NULL");
-    }
-
-    if (search) {
-      // Parse typed search syntax (tag:, -tag:, cat:, format:, user:)
-      const tokenRegex = /(?:^|\s)([-+]?[a-zA-Z_]+):(?:"([^"]+)"|'([^']+)'|(\S+))/g;
-      let match;
-      const includeTags = [];
-      const excludeTags = [];
-      const searchCats = [];
-      const searchFormats = [];
-      const searchUsers = [];
-
-      while ((match = tokenRegex.exec(search)) !== null) {
-        const key = match[1].toLowerCase();
-        const val = (match[2] !== undefined ? match[2] : match[3] !== undefined ? match[3] : match[4] || '').trim();
-        if (!val) continue;
-
-        if (key === 'tag') {
-          includeTags.push(val);
-        } else if (key === '-tag' || key === '!tag') {
-          excludeTags.push(val);
-        } else if (key === 'cat' || key === 'category') {
-          searchCats.push(val);
-        } else if (key === 'format' || key === 'ext') {
-          searchFormats.push(val.toLowerCase().replace(/^\./, ''));
-        } else if (key === 'user' || key === 'creator' || key === 'author' || key === 'uploader') {
-          searchUsers.push(val);
-        }
-      }
-
-      includeTags.forEach(t => {
-        conds.push("m.id IN (SELECT mt.model_id FROM model_tags mt JOIN tags t ON mt.tag_id = t.id WHERE t.name LIKE ?)");
-        params.push(`%${t}%`);
-      });
-
-      excludeTags.forEach(t => {
-        conds.push("m.id NOT IN (SELECT mt.model_id FROM model_tags mt JOIN tags t ON mt.tag_id = t.id WHERE t.name LIKE ?)");
-        params.push(`%${t}%`);
-      });
-
-      searchCats.forEach(c => {
-        conds.push("m.category_id IN (SELECT id FROM categories WHERE name LIKE ?)");
-        params.push(`%${c}%`);
-      });
-
-      searchFormats.forEach(f => {
-        conds.push("m.id IN (SELECT DISTINCT model_id FROM files WHERE file_type = ?)");
-        params.push(f);
-      });
-
-      searchUsers.forEach(u => {
-        conds.push("m.user_id IN (SELECT id FROM users WHERE username LIKE ?)");
-        params.push(`%${u}%`);
-      });
-
-      const freeText = search.replace(/(?:^|\s)([-+]?[a-zA-Z_]+):(?:"([^"]+)"|'([^']+)'|(\S+))/g, ' ').replace(/\s+/g, ' ').trim();
-      if (freeText) {
-        const s = `%${freeText}%`;
-        conds.push(`(
-          m.name LIKE ?
-          OR m.description LIKE ?
-          OR m.category_id IN (SELECT id FROM categories WHERE name LIKE ?)
-          OR m.id IN (SELECT mt.model_id FROM model_tags mt JOIN tags t ON mt.tag_id = t.id WHERE t.name LIKE ?)
-          OR m.id IN (SELECT pm.model_id FROM project_models pm JOIN projects p ON pm.project_id = p.id WHERE p.name LIKE ?)
-        )`);
-        params.push(s, s, s, s, s);
-      }
-    }
-    if (category) {
-      if (category === 'uncategorized' || category === 'none') {
-        conds.push("m.category_id IS NULL");
-      } else {
-        conds.push("m.category_id=?");
-        params.push(Number(category));
-      }
-    }
-    if (tag) {
-      if (tag === 'untagged' || tag === 'none') {
-        conds.push("m.id NOT IN (SELECT model_id FROM model_tags)");
-      } else {
-        conds.push("m.id IN (SELECT model_id FROM model_tags WHERE tag_id=?)");
-        params.push(Number(tag));
-      }
-    }
-    if (format && format !== 'all') {
-      conds.push("m.id IN (SELECT DISTINCT model_id FROM files WHERE file_type=?)");
-      params.push(format.toLowerCase());
-    }
-    if (user) { conds.push("m.user_id=?"); params.push(Number(user)); }
-    if (printed === 'true') conds.push("m.id IN (SELECT DISTINCT model_id FROM print_history)");
-    else if (printed === 'false') conds.push("m.id NOT IN (SELECT DISTINCT model_id FROM print_history)");
-    if (project_id) { conds.push("m.id IN (SELECT model_id FROM project_models WHERE project_id=?)"); params.push(Number(project_id)); }
-
-    let countQuery = 'SELECT COUNT(m.id) as total FROM models m';
-    if (conds.length) {
-      const whereClause = ' WHERE ' + conds.join(' AND ');
-      query += whereClause;
-      countQuery += whereClause;
-    }
-    
-    const totalItems = get(countQuery, params).total;
-    const parsedLimit = Number(limit) || 24;
-    const parsedPage = Math.max(1, Number(page) || 1);
-    const totalPages = Math.ceil(totalItems / parsedLimit);
-    const offset = (parsedPage - 1) * parsedLimit;
-
-    const sortMap = { name:'m.name', created:'m.created_at', updated:'m.updated_at', prints:'print_count', files:'file_count' };
-    const sqlOrder = order ? (order === 'asc' ? 'ASC' : 'DESC') : (sort === 'name' ? 'ASC' : 'DESC');
-    query += ` ORDER BY ${sortMap[sort]||'m.updated_at'} ${sqlOrder} LIMIT ? OFFSET ?`;
-    params.push(parsedLimit, offset);
-    
-    const rawModels = all(query, params);
-    const modelIds = rawModels.map(m => m.id);
-
-    // High-performance batched tag, project, file stats, and preview fetching for current page
-    const tagsByModel = {};
-    const projectsByModel = {};
-    const fileStatsByModel = {};
-    const printCountByModel = {};
-    const stlByModel = {};
-    const mfByModel = {};
-    const previewFileById = {};
-
-    if (modelIds.length) {
-      const placeholders = modelIds.map(() => '?').join(',');
-      const allTags = all(`SELECT mt.model_id, t.id, t.name FROM tags t JOIN model_tags mt ON mt.tag_id=t.id WHERE mt.model_id IN (${placeholders})`, modelIds);
-      allTags.forEach(t => {
-        if (!tagsByModel[t.model_id]) tagsByModel[t.model_id] = [];
-        tagsByModel[t.model_id].push({ id: t.id, name: t.name });
-      });
-
-      const allProjects = all(`SELECT pm.model_id, p.id, p.name, p.visibility FROM projects p JOIN project_models pm ON pm.project_id=p.id WHERE pm.model_id IN (${placeholders})`, modelIds);
-      allProjects.forEach(p => {
-        if (!projectsByModel[p.model_id]) projectsByModel[p.model_id] = [];
-        projectsByModel[p.model_id].push({ id: p.id, name: p.name, visibility: p.visibility });
-      });
-
-      const fileCounts = all(`SELECT model_id, COUNT(*) as file_count, GROUP_CONCAT(DISTINCT file_type) as file_types FROM files WHERE model_id IN (${placeholders}) GROUP BY model_id`, modelIds);
-      fileCounts.forEach(r => { fileStatsByModel[r.model_id] = r; });
-
-      const printCounts = all(`SELECT model_id, COUNT(*) as print_count FROM print_history WHERE model_id IN (${placeholders}) GROUP BY model_id`, modelIds);
-      printCounts.forEach(r => { printCountByModel[r.model_id] = r.print_count; });
-
-      // Most-recent stl/3mf per model, in one pass (newest-first)
-      const previewCandidates = all(`SELECT id, model_id, filename, library_path, file_type, uploaded_at FROM files WHERE model_id IN (${placeholders}) AND file_type IN ('stl','3mf') ORDER BY uploaded_at DESC`, modelIds);
-      previewCandidates.forEach(f => {
-        if (f.file_type === 'stl' && !stlByModel[f.model_id]) stlByModel[f.model_id] = f;
-        if (f.file_type === '3mf' && !mfByModel[f.model_id]) mfByModel[f.model_id] = f;
-        previewFileById[f.id] = f;
-      });
-
-      // Handle any explicit preview_file_id not already fetched
-      const previewIds = [...new Set(rawModels.map(m => m.preview_file_id).filter(id => id != null && !previewFileById[id]))];
-      if (previewIds.length) {
-        const pPlaceholders = previewIds.map(() => '?').join(',');
-        const extraPreview = all(`SELECT id, filename, library_path, file_type FROM files WHERE id IN (${pPlaceholders}) AND file_type IN ('stl','3mf')`, previewIds);
-        extraPreview.forEach(f => { previewFileById[f.id] = f; });
-      }
-    }
-
-    const models = rawModels.map(m => {
-      const preview = m.preview_file_id != null ? previewFileById[m.preview_file_id] : null;
-      const stlFallback = stlByModel[m.id];
-      const stl_file_name = preview ? preview.filename : (stlFallback ? stlFallback.filename : null);
-      const stl_file_libpath = preview ? preview.library_path : (stlFallback ? stlFallback.library_path : null);
-      const mfEntry = mfByModel[m.id];
-
-      let stl_url = null;
-      if (stl_file_name) {
-        stl_url = getFileUrl({ filename: stl_file_name, library_path: stl_file_libpath });
-      } else if (mfEntry) {
-        stl_url = getFileUrl({ filename: mfEntry.filename, library_path: mfEntry.library_path });
-      }
-      
-      let thumb_url = getThumbUrl(m.thumbnail, m.library_path);
-
-      const fstats = fileStatsByModel[m.id];
-      const print_count = printCountByModel[m.id] || 0;
-
-      return {
-        ...m,
-        thumbnail: thumb_url,
-        stl_file: stl_url,
-        file_count: fstats ? fstats.file_count : 0,
-        file_types: fstats && fstats.file_types ? [...new Set(fstats.file_types.split(','))] : [],
-        print_count,
-        tags: tagsByModel[m.id] || [],
-        projects: projectsByModel[m.id] || [],
-        has_printed: print_count > 0,
-      };
-    });
-
-    const totalSizeObj = get('SELECT SUM(file_size) as total_bytes FROM files');
-    const totalStorageBytes = totalSizeObj?.total_bytes || 0;
-    
-    res.json({
-      models,
-      totalItems,
-      totalPages,
-      currentPage: parsedPage,
-      limit: parsedLimit,
-      totalStorageBytes
-    });
+    res.json(listModels(req.query, req.user));
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to fetch models' }); }
 });
 
@@ -423,6 +205,9 @@ router.post('/:id/versions', authenticate, (req, res) => {
     const id = Number(req.params.id);
     const parent = get('SELECT * FROM models WHERE id = ?', [id]);
     if (!parent) return res.status(404).json({ error: 'Parent model not found' });
+    if (req.user.role !== 'admin' && parent.user_id && parent.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
 
     const rootId = parent.parent_id || parent.id;
     const { name, description } = req.body;
@@ -441,6 +226,87 @@ router.post('/:id/versions', authenticate, (req, res) => {
 
     res.status(201).json({ id: r.lastId });
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to create version' }); }
+});
+
+// ─── POST /api/models/import ──────────────────────────────────────────────────
+// Imports model metadata from a public URL (e.g. Printables, MakerWorld, or direct .stl/.3mf/.zip).
+router.post('/import', authenticate, requireUploader, async (req, res) => {
+  try {
+    const rawUrl = req.body?.url;
+    const safeTarget = validateExternalUrl(rawUrl, { allowPrivateNetwork: false });
+    if (!safeTarget) {
+      return res.status(400).json({ error: 'Valid public http/https URL is required' });
+    }
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
+    let response;
+    try {
+      response = await fetch(safeTarget, {
+        signal: controller.signal,
+        headers: { 'User-Agent': 'GyroidVault-Importer/1.0', 'Accept': 'text/html,application/octet-stream,*/*' }
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    if (!response.ok) {
+      return res.status(502).json({ error: `Remote server returned HTTP ${response.status}` });
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    const urlPath = new URL(safeTarget).pathname;
+    const urlFileName = path.basename(urlPath) || 'imported_model';
+    const ext = path.extname(urlFileName).toLowerCase();
+
+    let title = path.parse(urlFileName).name || 'Imported Model';
+    let description = '';
+    let directFileBuf = null;
+
+    if (['.stl', '.3mf', '.step', '.stp', '.obj', '.zip'].includes(ext) || contentType.includes('application/octet-stream')) {
+      const arr = await response.arrayBuffer();
+      directFileBuf = Buffer.from(arr);
+    } else {
+      const html = await response.text();
+      const ogTitle = html.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i)
+        || html.match(/<title[^>]*>([^<]+)<\/title>/i);
+      const ogDesc = html.match(/<meta[^>]+property=["']og:description["'][^>]+content=["']([^"']+)["']/i)
+        || html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i);
+      if (ogTitle && ogTitle[1]) title = ogTitle[1].replace(/\s*[-|]\s*(Printables|MakerWorld|Thingiverse).*$/i, '').trim();
+      if (ogDesc && ogDesc[1]) description = ogDesc[1].trim();
+    }
+
+    const safeName = title.replace(/[<>:"/\\|?*]/g, '').trim() || `model_${Date.now()}`;
+    let libPath = path.join(LIBRARY_PATH, safeName);
+    const confinedLib = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, libPath));
+    if (!confinedLib) return res.status(400).json({ error: 'Invalid model path' });
+    libPath = confinedLib;
+    if (!fs.existsSync(libPath)) fs.mkdirSync(libPath, { recursive: true });
+
+    const r = run(
+      'INSERT INTO models (name, description, source_url, user_id, library_path) VALUES (?, ?, ?, ?, ?)',
+      [title.slice(0, 200), description.slice(0, 4000), safeUrl(safeTarget), req.user.id, libPath]
+    );
+    const modelId = r.lastId;
+
+    if (directFileBuf && directFileBuf.length > 0 && ['.stl', '.3mf', '.step', '.stp', '.obj', '.zip'].includes(ext)) {
+      const destFile = path.join(libPath, path.basename(urlFileName));
+      fs.writeFileSync(destFile, directFileBuf);
+      const ft = getFileType(urlFileName);
+      const fRes = run(
+        'INSERT INTO files (model_id, filename, original_name, file_size, file_type, library_path, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+        [modelId, path.basename(urlFileName), urlFileName, directFileBuf.length, ft, destFile, req.user.id]
+      );
+      if (ft === 'stl' || ft === '3mf') {
+        run('UPDATE models SET preview_file_id=? WHERE id=?', [fRes.lastId, modelId]);
+      }
+    }
+
+    res.status(201).json(get('SELECT * FROM models WHERE id=?', [modelId]));
+  } catch (e) {
+    console.error('Import from URL failed:', e);
+    res.status(500).json({ error: e.name === 'AbortError' ? 'Remote URL timed out' : 'Failed to import from URL' });
+  }
 });
 
 // ─── POST /api/models ─────────────────────────────────────────────────────────
@@ -897,18 +763,28 @@ router.post('/:id/thumbnail', authenticate, upload.single('thumbnail'), (req, re
 router.put('/:id/projects', authenticate, (req, res) => {
   try {
     const modelId = Number(req.params.id);
-    const model = get('SELECT id FROM models WHERE id=?', [modelId]);
+    const model = get('SELECT id, user_id FROM models WHERE id=?', [modelId]);
     if (!model) return res.status(404).json({ error: 'Model not found' });
+    if (req.user.role !== 'admin' && model.user_id && model.user_id !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
 
     const { project_ids } = req.body;
     if (!Array.isArray(project_ids)) return res.status(400).json({ error: 'project_ids array required' });
 
-    // Remove existing assignments
-    run('DELETE FROM project_models WHERE model_id=?', [modelId]);
+    // Remove existing assignments (preserve private collections owned by other users)
+    if (req.user.role === 'admin') {
+      run('DELETE FROM project_models WHERE model_id=?', [modelId]);
+    } else {
+      run('DELETE FROM project_models WHERE model_id=? AND project_id IN (SELECT id FROM projects WHERE visibility="public" OR user_id=?)', [modelId, req.user.id]);
+    }
 
-    // Insert new assignments
+    // Insert new assignments (verify target project access)
     for (const pid of project_ids) {
-      run('INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)', [Number(pid), modelId]);
+      const prj = get('SELECT id, visibility, user_id FROM projects WHERE id=?', [Number(pid)]);
+      if (prj && (req.user.role === 'admin' || prj.visibility === 'public' || prj.user_id === req.user.id)) {
+        run('INSERT OR IGNORE INTO project_models (project_id, model_id) VALUES (?, ?)', [prj.id, modelId]);
+      }
     }
 
     const updatedProjects = all('SELECT p.id, p.name, p.visibility FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=?', [modelId]);
@@ -923,11 +799,12 @@ router.put('/:id/projects', authenticate, (req, res) => {
 router.post('/:id/prints', authenticate, (req, res) => {
   try {
     const id = Number(req.params.id);
-    if (!get('SELECT id FROM models WHERE id=?', [id])) return res.status(404).json({ error: 'Model not found' });
+    const model = get('SELECT id, user_id FROM models WHERE id=?', [id]);
+    if (!model) return res.status(404).json({ error: 'Model not found' });
     const { material_id, successful = true, notes = '', printed_at } = req.body;
     const date = printed_at || new Date().toISOString();
-    const r = run('INSERT INTO print_history (model_id,material_id,successful,notes,printed_at) VALUES (?,?,?,?,?)',
-      [id, material_id||null, successful?1:0, notes, date]);
+    const r = run('INSERT INTO print_history (model_id,material_id,user_id,successful,notes,printed_at) VALUES (?,?,?,?,?,?)',
+      [id, material_id||null, req.user.id, successful?1:0, notes, date]);
     run("UPDATE models SET updated_at=datetime('now') WHERE id=?", [id]);
     res.status(201).json(get('SELECT ph.*,mat.name as material_name FROM print_history ph LEFT JOIN materials mat ON ph.material_id=mat.id WHERE ph.id=?', [r.lastId]));
   } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to add print' }); }

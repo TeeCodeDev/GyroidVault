@@ -1,5 +1,6 @@
 const { all, get, run } = require('../database');
 const { getFileUrl, getSlicerLinks } = require('../utils/modelHelpers');
+const { TOOLS } = require('./tools');
 
 const PROTOCOL_VERSION = '2024-11-05';
 const SERVER_INFO = {
@@ -7,84 +8,26 @@ const SERVER_INFO = {
   version: '2.3.1'
 };
 
-const TOOLS = [
-  {
-    name: 'search_models',
-    description: 'Search and filter 3D models in the GyroidVault library by query, tag, category, or format.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        query: { type: 'string', description: 'Search term for model name or description' },
-        category: { type: 'string', description: 'Filter by category name' },
-        tag: { type: 'string', description: 'Filter by tag name' },
-        format: { type: 'string', description: 'Filter by 3D file format (stl, 3mf, step, gcode, obj)' },
-        limit: { type: 'number', description: 'Maximum number of models to return (default 10, max 50)' }
-      }
-    }
-  },
-  {
-    name: 'get_model_details',
-    description: 'Retrieve full details of a specific 3D model including all parts, dimensions, print tips, print history, and tags.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        model_id: { type: 'number', description: 'The numeric ID of the model' }
-      },
-      required: ['model_id']
-    }
-  },
-  {
-    name: 'list_collections',
-    description: 'List all curated collections and multi-part project folders with model counts.',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
-  },
-  {
-    name: 'get_collection',
-    description: 'Get all 3D models contained within a specific collection.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        collection_id: { type: 'number', description: 'The numeric ID of the collection' }
-      },
-      required: ['collection_id']
-    }
-  },
-  {
-    name: 'get_slicer_link',
-    description: 'Generate a direct protocol deep-link to open a 3D model file directly in a slicer (OrcaSlicer, Bambu Studio, Creality Print, Cura).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        file_id: { type: 'number', description: 'The numeric ID of the 3D file' },
-        slicer: {
-          type: 'string',
-          enum: ['orcaslicer', 'bambustudio', 'crealityprint', 'cura'],
-          description: 'Target slicer software (default: orcaslicer)'
-        }
-      },
-      required: ['file_id']
-    }
-  },
-  {
-    name: 'update_model',
-    description: 'Update a model title, recommended print tips/settings, or tags.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        model_id: { type: 'number', description: 'The numeric ID of the model' },
-        name: { type: 'string', description: 'New model title' },
-        print_tips: { type: 'string', description: 'Recommended slicer/print settings, supports needed, etc.' },
-        tags: { type: 'array', items: { type: 'string' }, description: 'List of tag names to assign to the model' }
-      },
-      required: ['model_id']
-    }
+function canAccessModel(model, user) {
+  if (!user) return false;
+  if (user.role === 'admin') return true;
+  const privateProjects = all(
+    'SELECT p.user_id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="private"',
+    [model.id]
+  );
+  const publicProjects = all(
+    'SELECT p.id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="public"',
+    [model.id]
+  );
+  if (privateProjects.length > 0 && publicProjects.length === 0) {
+    return privateProjects.some(p => p.user_id === user.id) || model.user_id === user.id;
   }
-];
+  return true;
+}
 
-async function handleToolCall(name, args = {}) {
+async function handleToolCall(name, args = {}, user = null) {
+  if (!user) throw new Error('Authentication required');
+
   switch (name) {
     case 'search_models': {
       const limit = Math.min(Math.max(Number(args.limit) || 10, 1), 50);
@@ -98,6 +41,16 @@ async function handleToolCall(name, args = {}) {
         WHERE m.parent_id IS NULL
       `;
       const params = [];
+
+      if (user.role !== 'admin') {
+        query += ` AND (
+          m.user_id = ?
+          OR EXISTS (SELECT 1 FROM project_models pm JOIN projects p ON p.id = pm.project_id WHERE pm.model_id = m.id AND p.visibility = 'public')
+          OR NOT EXISTS (SELECT 1 FROM project_models pm JOIN projects p ON p.id = pm.project_id WHERE pm.model_id = m.id AND p.visibility = 'private')
+          OR EXISTS (SELECT 1 FROM project_models pm JOIN projects p ON p.id = pm.project_id WHERE pm.model_id = m.id AND p.visibility = 'private' AND p.user_id = ?)
+        )`;
+        params.push(user.id, user.id);
+      }
 
       if (args.query) {
         query += ' AND (m.name LIKE ? OR m.description LIKE ?)';
@@ -141,6 +94,7 @@ async function handleToolCall(name, args = {}) {
         LEFT JOIN categories c ON m.category_id = c.id 
         WHERE m.id = ?`, [id]);
       if (!model) throw new Error(`Model #${id} not found`);
+      if (!canAccessModel(model, user)) throw new Error('Access denied to private model');
 
       const files = all('SELECT id, filename, original_name, file_size, file_type, uploaded_at FROM files WHERE model_id = ?', [id]);
       const tags = all('SELECT t.name FROM tags t JOIN model_tags mt ON mt.tag_id = t.id WHERE mt.model_id = ?', [id]);
@@ -164,19 +118,28 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'list_collections': {
-      const collections = all(`
+      let query = `
         SELECT p.id, p.name, p.description, p.visibility,
                (SELECT COUNT(*) FROM project_models WHERE project_id = p.id) as model_count
         FROM projects p
-        ORDER BY p.name ASC
-      `);
+      `;
+      const params = [];
+      if (user.role !== 'admin') {
+        query += ' WHERE p.visibility = "public" OR p.user_id = ?';
+        params.push(user.id);
+      }
+      query += ' ORDER BY p.name ASC';
+      const collections = all(query, params);
       return { collections };
     }
 
     case 'get_collection': {
       const id = Number(args.collection_id);
-      const collection = get('SELECT id, name, description, visibility FROM projects WHERE id = ?', [id]);
+      const collection = get('SELECT id, name, description, visibility, user_id FROM projects WHERE id = ?', [id]);
       if (!collection) throw new Error(`Collection #${id} not found`);
+      if (collection.visibility === 'private' && user.role !== 'admin' && collection.user_id !== user.id) {
+        throw new Error('Access denied to private collection');
+      }
 
       const models = all(`
         SELECT m.id, m.name, c.name as category_name
@@ -200,6 +163,8 @@ async function handleToolCall(name, args = {}) {
       const slicer = (args.slicer || 'orcaslicer').toLowerCase();
       const file = get('SELECT * FROM files WHERE id = ?', [fileId]);
       if (!file) throw new Error(`File #${fileId} not found`);
+      const model = get('SELECT id, user_id FROM models WHERE id = ?', [file.model_id]);
+      if (!model || !canAccessModel(model, user)) throw new Error('Access denied to private file');
 
       const fileUrl = getFileUrl(file);
       const links = getSlicerLinks(fileUrl, file.original_name || file.filename);
@@ -214,9 +179,11 @@ async function handleToolCall(name, args = {}) {
     }
 
     case 'update_model': {
+      if (user.role === 'viewer') throw new Error('Viewer accounts cannot modify data');
       const id = Number(args.model_id);
-      const model = get('SELECT id FROM models WHERE id = ?', [id]);
+      const model = get('SELECT id, user_id FROM models WHERE id = ?', [id]);
       if (!model) throw new Error(`Model #${id} not found`);
+      if (user.role !== 'admin' && model.user_id !== user.id) throw new Error('Forbidden');
 
       if (args.name !== undefined) {
         run('UPDATE models SET name = ? WHERE id = ?', [args.name.trim(), id]);
@@ -250,7 +217,7 @@ async function handleToolCall(name, args = {}) {
   }
 }
 
-async function handleMcpMessage(message) {
+async function handleMcpMessage(message, user = null) {
   const { jsonrpc, id, method, params } = message;
   if (jsonrpc !== '2.0') {
     return { jsonrpc: '2.0', id, error: { code: -32600, message: 'Invalid Request: jsonrpc must be 2.0' } };
@@ -282,7 +249,7 @@ async function handleMcpMessage(message) {
       try {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
-        const result = await handleToolCall(toolName, toolArgs);
+        const result = await handleToolCall(toolName, toolArgs, user);
         return {
           jsonrpc: '2.0',
           id,

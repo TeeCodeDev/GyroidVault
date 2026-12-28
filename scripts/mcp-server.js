@@ -35,7 +35,7 @@ async function main() {
 
     try {
       const message = JSON.parse(trimmed);
-      const response = await handleMcpMessage(message);
+      const response = await handleMcpMessage(message, { id: 0, role: 'admin', username: 'local-mcp' });
       process.stdout.write(JSON.stringify(response) + '\n');
     } catch (err) {
       const errResponse = {

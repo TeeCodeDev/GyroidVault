@@ -1,64 +1,53 @@
-const LEVELS = {
-  debug: 0,
-  info: 1,
-  warn: 2,
-  error: 3
-};
+const pino = require('pino');
 
 const currentLevel = (process.env.LOG_LEVEL || 'info').toLowerCase();
-const minLevel = LEVELS[currentLevel] !== undefined ? LEVELS[currentLevel] : LEVELS.info;
+const useJson = process.env.LOG_FORMAT === 'json' || process.env.NODE_ENV === 'production';
 
-function pad(n) {
-  return n < 10 ? '0' + n : n;
+const pinoInstance = pino({
+  level: ['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'silent'].includes(currentLevel) ? currentLevel : 'info',
+  base: { service: 'gyroidvault' },
+  timestamp: pino.stdTimeFunctions.isoTime
+});
+
+function formatLegacy(level, tag, message, args) {
+  const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  const prefix = `[${now}] [${level.toUpperCase()}] [${tag}]`;
+  return args && args.length > 0 ? [prefix, message, ...args] : [prefix, message];
 }
 
-function getTimestamp() {
-  const now = new Date();
-  const year = now.getFullYear();
-  const month = pad(now.getMonth() + 1);
-  const day = pad(now.getDate());
-  const hours = pad(now.getHours());
-  const minutes = pad(now.getMinutes());
-  const seconds = pad(now.getSeconds());
-  return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`;
-}
-
-function formatMessage(level, tag, message, args) {
-  const ts = getTimestamp();
-  const prefix = `[${ts}] [${level.toUpperCase()}] [${tag}]`;
-  if (args && args.length > 0) {
-    return [prefix, message, ...args];
+function logWithLevel(level, tag, message, args) {
+  if (useJson) {
+    const meta = { tag };
+    if (args && args.length > 0) {
+      const err = args.find(a => a instanceof Error);
+      if (err) meta.err = err;
+      else meta.extra = args.length === 1 ? args[0] : args;
+    }
+    pinoInstance[level](meta, String(message ?? ''));
+    return;
   }
-  return [prefix, message];
+  const fn = level === 'error' ? console.error : level === 'warn' ? console.warn : console.log;
+  fn(...formatLegacy(level, tag, message, args));
 }
 
 const logger = {
   debug(tag, message, ...args) {
-    if (minLevel <= LEVELS.debug) {
-      console.log(...formatMessage('debug', tag, message, args));
-    }
+    if (pinoInstance.isLevelEnabled('debug')) logWithLevel('debug', tag, message, args);
   },
 
   info(tag, message, ...args) {
-    if (minLevel <= LEVELS.info) {
-      console.log(...formatMessage('info', tag, message, args));
-    }
+    if (pinoInstance.isLevelEnabled('info')) logWithLevel('info', tag, message, args);
   },
 
   warn(tag, message, ...args) {
-    if (minLevel <= LEVELS.warn) {
-      console.warn(...formatMessage('warn', tag, message, args));
-    }
+    if (pinoInstance.isLevelEnabled('warn')) logWithLevel('warn', tag, message, args);
   },
 
   error(tag, message, ...args) {
-    if (minLevel <= LEVELS.error) {
-      console.error(...formatMessage('error', tag, message, args));
-    }
+    if (pinoInstance.isLevelEnabled('error')) logWithLevel('error', tag, message, args);
   },
 
   requestLogger(req, res, next) {
-    // Only log API requests and uploads to avoid spamming for every tiny static chunk
     if (!req.path.startsWith('/api') && !req.path.startsWith('/uploads')) {
       return next();
     }

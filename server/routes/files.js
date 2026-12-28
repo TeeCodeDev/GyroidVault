@@ -3,154 +3,79 @@ const router = express.Router();
 const path = require('path');
 const fs = require('fs');
 
-const { get, all, run } = require('../database');
-const { LIBRARY_PATH, UPLOADS_DIR } = require('../config');
+const { get, run } = require('../database');
+const { LIBRARY_PATH, UPLOADS_DIR, MAX_3MF_CONVERT_BYTES } = require('../config');
 const { authenticate } = require('../middleware/auth');
 const { heavyLimiter } = require('../middleware/rateLimit');
 const { upload, getFileType } = require('../middleware/upload');
-const { validatePathConfinement } = require('../middleware/security');
-const { getSettingBool, getZipEntryBuffer } = require('../utils/modelHelpers');
+const { validateExternalUrl } = require('../middleware/security');
+const { getMimeType } = require('../utils/fileTypes');
+const { getSettingBool } = require('../utils/modelHelpers');
+const { checkFileAccess, readArchiveFileBuffer, resolvePhysicalFilePath } = require('../services/fileAccessService');
+
+function withShareOrAuth(req, res, handler) {
+  if (req.query.share || !getSettingBool('require_login_to_view')) {
+    return handler();
+  }
+  return authenticate(req, res, handler);
+}
 
 // ─── GET /api/files/:id/stream ────────────────────────────────────────────────
-router.get('/:id/stream', (req, res, next) => {
+router.get('/:id/stream', (req, res) => {
   const shareSlug = req.query.share;
-  const doStream = () => {
-    try {
-      const id = Number(req.params.id);
-      const file = get('SELECT * FROM files WHERE id=?', [id]);
-      if (!file) return res.status(404).json({ error: 'File not found' });
-
-      if (shareSlug) {
-        const share = get("SELECT * FROM shares WHERE id=? AND (expires_at IS NULL OR expires_at > datetime('now'))", [shareSlug]);
-        if (!share || file.model_id !== share.model_id) {
-          return res.status(403).json({ error: 'Invalid or expired share link' });
-        }
-      } else {
-        // Enforce privacy check: if model is in private project(s), ensure user is owner or admin
-        const privateProjects = all('SELECT p.user_id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="private"', [file.model_id]);
-        if (privateProjects.length > 0) {
-          if (!req.user || (req.user.role !== 'admin' && !privateProjects.some(p => p.user_id === req.user.id))) {
-            return res.status(403).json({ error: 'Access denied to private file' });
-          }
-        }
-      }
-
-      if (file.is_archive_entry && file.library_path && file.library_path.includes('::')) {
-        const [zipPath, entryPath] = file.library_path.split('::');
-        if (!fs.existsSync(zipPath)) return res.status(404).json({ error: 'Archive file not found' });
-
-        const AdmZip = require('adm-zip');
-        const zip = new AdmZip(zipPath);
-        const entry = zip.getEntry(entryPath);
-        if (!entry) return res.status(404).json({ error: 'File not found in archive' });
-
-        const mimeMap = {
-          '.stl': 'model/stl',
-          '.3mf': 'model/3mf',
-          '.obj': 'model/obj',
-          '.step': 'model/step',
-          '.stp': 'model/step',
-          '.f3d': 'application/octet-stream',
-          '.gcode': 'text/x-gcode',
-          '.bgcode': 'application/octet-stream',
-          '.png': 'image/png',
-          '.jpg': 'image/jpeg',
-          '.jpeg': 'image/jpeg',
-          '.webp': 'image/webp',
-          '.pdf': 'application/pdf',
-          '.txt': 'text/plain',
-          '.md': 'text/markdown'
-        };
-        const ext = path.extname(file.filename).toLowerCase();
-        const contentType = mimeMap[ext] || 'application/octet-stream';
-
-        res.setHeader('Content-Type', contentType);
-        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(file.filename)}"`);
-        return res.send(getZipEntryBuffer(entry));
-      }
-
-      if (file.library_path && fs.existsSync(file.library_path)) {
-        const confined = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, file.library_path));
-        if (!confined) return res.status(403).json({ error: 'Access denied' });
-        return res.sendFile(confined);
-      }
-      const uploadPath = path.join(UPLOADS_DIR, file.filename);
-      if (fs.existsSync(uploadPath)) {
-        const confined = validatePathConfinement(UPLOADS_DIR, path.relative(UPLOADS_DIR, uploadPath));
-        if (!confined) return res.status(403).json({ error: 'Access denied' });
-        return res.sendFile(confined);
-      }
-
-      res.status(404).json({ error: 'File data not found on disk' });
-    } catch (e) {
-      console.error('Stream error:', e);
-      res.status(500).json({ error: 'Failed to stream file' });
-    }
-  };
-
-  if (shareSlug) {
-    doStream();
-  } else if (getSettingBool('require_login_to_view')) {
-    authenticate(req, res, doStream);
-  } else {
-    doStream();
-  }
-});
-
-// ─── GET /api/files/:id/download/:filename? ──────────────────────────────────
-router.get('/:id/download/:filename?', heavyLimiter, (req, res, next) => {
-  const shareSlug = req.query.share;
-  const doDownload = () => {
+  withShareOrAuth(req, res, () => {
     try {
       const file = get('SELECT * FROM files WHERE id=?', [Number(req.params.id)]);
       if (!file) return res.status(404).json({ error: 'File not found' });
 
-      if (shareSlug) {
-        const share = get("SELECT * FROM shares WHERE id=? AND (expires_at IS NULL OR expires_at > datetime('now'))", [shareSlug]);
-        if (!share || file.model_id !== share.model_id) {
-          return res.status(403).json({ error: 'Invalid or expired share link' });
-        }
-      } else {
-        const privateProjects = all('SELECT p.user_id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="private"', [file.model_id]);
-        if (privateProjects.length > 0) {
-          if (!req.user || (req.user.role !== 'admin' && !privateProjects.some(p => p.user_id === req.user.id))) {
-            return res.status(403).json({ error: 'Access denied to private file' });
-          }
-        }
+      const access = checkFileAccess(file, shareSlug, req.user);
+      if (!access.allowed) return res.status(access.status).json({ error: access.error });
+
+      const archive = readArchiveFileBuffer(file);
+      if (archive) {
+        if (archive.errorStatus) return res.status(archive.errorStatus).json({ error: archive.error });
+        res.setHeader('Content-Type', getMimeType(file.filename));
+        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(file.filename)}"`);
+        return res.send(archive.buffer);
       }
 
-      if (file.is_archive_entry && file.library_path && file.library_path.includes('::')) {
-        const [zipPath, entryPath] = file.library_path.split('::');
-        const confinedZip = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, zipPath));
-        if (!confinedZip || !fs.existsSync(confinedZip)) return res.status(404).json({ error: 'Archive file not found' });
-        const AdmZip = require('adm-zip');
-        const zip = new AdmZip(confinedZip);
-        const entry = zip.getEntry(entryPath);
-        if (!entry) return res.status(404).json({ error: 'File not found in archive' });
-        const data = getZipEntryBuffer(entry);
+      const resolved = resolvePhysicalFilePath(file);
+      if (resolved.errorStatus) return res.status(resolved.errorStatus).json({ error: resolved.error });
+      return res.sendFile(resolved.filePath);
+    } catch (e) {
+      console.error('Stream error:', e);
+      res.status(500).json({ error: 'Failed to stream file' });
+    }
+  });
+});
+
+// ─── GET /api/files/:id/download/:filename? ──────────────────────────────────
+router.get('/:id/download/:filename?', heavyLimiter, (req, res) => {
+  const shareSlug = req.query.share;
+  withShareOrAuth(req, res, () => {
+    try {
+      const file = get('SELECT * FROM files WHERE id=?', [Number(req.params.id)]);
+      if (!file) return res.status(404).json({ error: 'File not found' });
+
+      const access = checkFileAccess(file, shareSlug, req.user);
+      if (!access.allowed) return res.status(access.status).json({ error: access.error });
+
+      const archive = readArchiveFileBuffer(file);
+      if (archive) {
+        if (archive.errorStatus) return res.status(archive.errorStatus).json({ error: archive.error });
         res.setHeader('Content-Type', 'application/octet-stream');
         res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(file.filename)}"`);
-        return res.send(data);
+        return res.send(archive.buffer);
       }
 
-      const p = file.library_path || path.join(UPLOADS_DIR, file.filename);
-      if (!fs.existsSync(p)) return res.status(404).json({ error: 'File not found on disk' });
-
-      const baseDir = file.library_path ? LIBRARY_PATH : UPLOADS_DIR;
-      const confined = validatePathConfinement(baseDir, path.relative(baseDir, p));
-      if (!confined) return res.status(403).json({ error: 'Access denied' });
-
-      res.download(confined, file.original_name);
-    } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to download' }); }
-  };
-
-  if (shareSlug) {
-    doDownload();
-  } else if (getSettingBool('require_login_to_view')) {
-    authenticate(req, res, doDownload);
-  } else {
-    doDownload();
-  }
+      const resolved = resolvePhysicalFilePath(file);
+      if (resolved.errorStatus) return res.status(resolved.errorStatus).json({ error: resolved.error });
+      return res.download(resolved.filePath, file.original_name);
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: 'Failed to download' });
+    }
+  });
 });
 
 // ─── GET /api/files/:id/3mf/:filename? ───────────────────────────────────────
@@ -158,25 +83,14 @@ router.get('/:id/download/:filename?', heavyLimiter, (req, res, next) => {
 // URL that does not end in .3mf, so a plain STL has to be wrapped server-side.
 router.get('/:id/3mf/:filename?', heavyLimiter, (req, res) => {
   const shareSlug = req.query.share;
-  const doConvert = () => {
+  withShareOrAuth(req, res, () => {
     try {
       const { stlToMesh, meshTo3mf } = require('../utils/3mf');
       const file = get('SELECT * FROM files WHERE id=?', [Number(req.params.id)]);
       if (!file) return res.status(404).json({ error: 'File not found' });
 
-      if (shareSlug) {
-        const share = get("SELECT * FROM shares WHERE id=? AND (expires_at IS NULL OR expires_at > datetime('now'))", [shareSlug]);
-        if (!share || file.model_id !== share.model_id) {
-          return res.status(403).json({ error: 'Invalid or expired share link' });
-        }
-      } else {
-        const privateProjects = all('SELECT p.user_id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="private"', [file.model_id]);
-        if (privateProjects.length > 0) {
-          if (!req.user || (req.user.role !== 'admin' && !privateProjects.some(p => p.user_id === req.user.id))) {
-            return res.status(403).json({ error: 'Access denied to private file' });
-          }
-        }
-      }
+      const access = checkFileAccess(file, shareSlug, req.user);
+      if (!access.allowed) return res.status(access.status).json({ error: access.error });
 
       if (file.file_type !== 'stl' && file.file_type !== '3mf') {
         return res.status(415).json({ error: 'Only STL and 3MF files can be served as 3MF' });
@@ -185,35 +99,24 @@ router.get('/:id/3mf/:filename?', heavyLimiter, (req, res) => {
       const name = String(file.original_name || file.filename).replace(/\.[^.]+$/, '').replace(/[/\\?%*:|"<>]/g, '_');
       let rawBuffer = null;
 
-      if (file.is_archive_entry && file.library_path && file.library_path.includes('::')) {
-        const [zipPath, entryPath] = file.library_path.split('::');
-        const confinedZip = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, zipPath));
-        if (!confinedZip || !fs.existsSync(confinedZip)) return res.status(404).json({ error: 'Archive file not found' });
-        const AdmZip = require('adm-zip');
-        const zip = new AdmZip(confinedZip);
-        const entry = zip.getEntry(entryPath);
-        if (!entry) return res.status(404).json({ error: 'File not found in archive' });
-        rawBuffer = getZipEntryBuffer(entry);
+      const archive = readArchiveFileBuffer(file);
+      if (archive) {
+        if (archive.errorStatus) return res.status(archive.errorStatus).json({ error: archive.error });
+        rawBuffer = archive.buffer;
         res.setHeader('Content-Type', 'model/3mf');
         if (file.file_type === '3mf') {
           res.setHeader('Content-Disposition', `attachment; filename="${name}.3mf"`);
           return res.send(rawBuffer);
         }
       } else {
-        const p = file.library_path || path.join(UPLOADS_DIR, file.filename);
-        if (!fs.existsSync(p)) return res.status(404).json({ error: 'File not found on disk' });
-
-        const baseDir = file.library_path ? LIBRARY_PATH : UPLOADS_DIR;
-        const confined = validatePathConfinement(baseDir, path.relative(baseDir, p));
-        if (!confined) return res.status(403).json({ error: 'Access denied' });
-
+        const resolved = resolvePhysicalFilePath(file);
+        if (resolved.errorStatus) return res.status(resolved.errorStatus).json({ error: resolved.error });
         res.setHeader('Content-Type', 'model/3mf');
-        if (file.file_type === '3mf') return res.download(confined, `${name}.3mf`);
-
-        if (fs.statSync(confined).size > 300 * 1024 * 1024) {
+        if (file.file_type === '3mf') return res.download(resolved.filePath, `${name}.3mf`);
+        if (fs.statSync(resolved.filePath).size > MAX_3MF_CONVERT_BYTES) {
           return res.status(413).json({ error: 'File too large to convert to 3MF' });
         }
-        rawBuffer = fs.readFileSync(confined);
+        rawBuffer = fs.readFileSync(resolved.filePath);
       }
 
       const mesh = stlToMesh(rawBuffer);
@@ -223,15 +126,31 @@ router.get('/:id/3mf/:filename?', heavyLimiter, (req, res) => {
       res.setHeader('Content-Disposition', `attachment; filename="${name}.3mf"`);
       res.setHeader('Content-Length', buffer.length);
       res.send(buffer);
-    } catch (e) { console.error(e); res.status(500).json({ error: 'Failed to build 3MF' }); }
-  };
+    } catch (e) {
+      console.error(e);
+      res.status(500).json({ error: 'Failed to build 3MF' });
+    }
+  });
+});
 
-  if (shareSlug) {
-    doConvert();
-  } else if (getSettingBool('require_login_to_view')) {
-    authenticate(req, res, doConvert);
-  } else {
-    doConvert();
+// ─── PUT /api/files/:id/print-status ─────────────────────────────────────────
+router.put('/:id/print-status', authenticate, (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const { status } = req.body;
+    if (!['pending', 'printed', 'failed'].includes(status)) {
+      return res.status(400).json({ error: 'Invalid print status (must be pending, printed, or failed)' });
+    }
+    const file = get('SELECT f.*, m.user_id as model_owner FROM files f JOIN models m ON f.model_id = m.id WHERE f.id=?', [id]);
+    if (!file) return res.status(404).json({ error: 'File not found' });
+    if (req.user.role !== 'admin' && file.model_owner && file.model_owner !== req.user.id) {
+      return res.status(403).json({ error: 'Forbidden' });
+    }
+    run('UPDATE files SET print_status=? WHERE id=?', [status, id]);
+    res.json({ success: true, id, print_status: status });
+  } catch (e) {
+    console.error(e);
+    res.status(500).json({ error: 'Failed to update file print status' });
   }
 });
 
@@ -286,18 +205,30 @@ router.post('/:id/send-to-printer', authenticate, async (req, res) => {
     fd.append('file', blob, file.original_name || file.filename);
     fd.append('root', 'gcodes');
     
-    const moonrakerUrl = `${printer.url}/server/files/upload`;
+    const basePrinterUrl = validateExternalUrl(printer.url, { allowPrivateNetwork: true });
+    if (!basePrinterUrl) {
+      return res.status(400).json({ error: 'Invalid or disallowed printer URL' });
+    }
+    const moonrakerUrl = `${basePrinterUrl}/server/files/upload`;
     
     const headers = {};
     if (printer.api_key) {
       headers['X-Api-Key'] = printer.api_key;
     }
 
-    const response = await fetch(moonrakerUrl, {
-      method: 'POST',
-      headers,
-      body: fd
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    let response;
+    try {
+      response = await fetch(moonrakerUrl, {
+        method: 'POST',
+        headers,
+        body: fd,
+        signal: controller.signal
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
     
     if (!response.ok) {
       const txt = await response.text();

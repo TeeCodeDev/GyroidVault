@@ -1,13 +1,10 @@
 FROM node:22-alpine
 
-# Install build dependencies for better-sqlite3
-RUN apk add --no-cache python3 make g++
-
 WORKDIR /app
 
-# Install dependencies
+# Install production dependencies
 COPY package*.json ./
-RUN npm ci --production && apk del python3 make g++
+RUN npm ci --omit=dev
 
 # Copy application
 COPY . .
@@ -17,6 +14,7 @@ RUN mkdir -p /app/data/uploads
 
 EXPOSE 3000
 ENV LIBRARY_PATH=/library
+ENV NODE_ENV=production
 
 VOLUME ["/app/data"]
 

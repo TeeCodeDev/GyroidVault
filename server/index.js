@@ -20,7 +20,7 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 // Database & Middleware
-const { initDatabase, get, saveDb } = require('./database');
+const { initDatabase, get, all, saveDb } = require('./database');
 const { setUploadsDir } = require('./middleware/upload');
 const { getJwtSecret } = require('./middleware/auth');
 const { apiLimiter } = require('./middleware/rateLimit');
@@ -66,7 +66,22 @@ app.use(helmet({
   hsts: false // Intentionally disabled for local Docker/HTTP deployments
 }));
 
-app.use(cors());
+const allowedCorsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(',').map(s => s.trim()).filter(Boolean)
+  : [];
+
+app.use(cors({
+  origin: (origin, cb) => {
+    // Allow same-origin / non-browser clients (no Origin header)
+    if (!origin) return cb(null, true);
+    if (allowedCorsOrigins.length > 0 && allowedCorsOrigins.includes(origin)) {
+      return cb(null, true);
+    }
+    // In local/LAN self-hosted deployments without explicit CORS_ORIGIN, allow same host
+    return cb(null, false);
+  },
+  credentials: true
+}));
 app.use(cookieParser());
 app.use(express.json());
 app.use(logger.requestLogger);
@@ -149,21 +164,43 @@ app.use('/js/vendor/occt', express.static(path.join(__dirname, '..', 'node_modul
   }
 }));
 
-app.use('/uploads', express.static(UPLOADS_DIR));
-if (fs.existsSync(LIBRARY_PATH)) {
-  app.use('/library-files', express.static(LIBRARY_PATH));
+/**
+ * Guard static file access so files belonging exclusively to private-collection models
+ * cannot be fetched directly via /uploads or /library-files by unauthorized users.
+ */
+function guardPrivateStaticFiles(baseDir, isLibrary) {
+  return (req, res, next) => {
+    if (req.query && req.query.share) {
+      const share = get("SELECT model_id FROM shares WHERE id=? AND (expires_at IS NULL OR expires_at > datetime('now'))", [String(req.query.share)]);
+      if (share) return next();
+    }
+    try {
+      const relPath = decodeURIComponent(req.path).replace(/^\/+/, '');
+      if (!relPath) return next();
+      const absPath = path.resolve(baseDir, relPath);
+      const file = isLibrary
+        ? get('SELECT model_id FROM files WHERE library_path = ?', [absPath])
+        : get('SELECT model_id FROM files WHERE filename = ?', [path.basename(relPath)]);
+      if (!file) return next();
+      const privateProjects = all('SELECT p.user_id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="private"', [file.model_id]);
+      if (privateProjects.length === 0) return next();
+      const publicProjects = all('SELECT p.id FROM projects p JOIN project_models pm ON p.id=pm.project_id WHERE pm.model_id=? AND p.visibility="public"', [file.model_id]);
+      if (publicProjects.length > 0) return next();
+      const model = get('SELECT user_id FROM models WHERE id=?', [file.model_id]);
+      if (req.user && (req.user.role === 'admin' || (model && model.user_id === req.user.id) || privateProjects.some(p => p.user_id === req.user.id))) {
+        return next();
+      }
+      return res.status(403).json({ error: 'Access denied to private file' });
+    } catch {
+      return next();
+    }
+  };
 }
 
-// Direct file access fallback for uploads
-app.get('/uploads/:filename', (req, res) => {
-  const safeFilename = path.basename(req.params.filename);
-  const filePath = path.join(UPLOADS_DIR, safeFilename);
-  if (fs.existsSync(filePath)) {
-    res.sendFile(filePath);
-  } else {
-    res.status(404).json({ error: 'File not found' });
-  }
-});
+app.use('/uploads', guardPrivateStaticFiles(UPLOADS_DIR, false), express.static(UPLOADS_DIR));
+if (fs.existsSync(LIBRARY_PATH)) {
+  app.use('/library-files', guardPrivateStaticFiles(LIBRARY_PATH, true), express.static(LIBRARY_PATH));
+}
 
 // ─── Route Mounting ────────────────────────────────────────────────────────
 

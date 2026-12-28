@@ -416,6 +416,30 @@ input,select,textarea{font-family:var(--font)}
 .sidebar-sub-item:hover{color:var(--text-primary);background:var(--bg-card-hover)}
 .sidebar-sub-item.active{color:var(--text-primary);background:rgba(255,255,255,0.06);font-weight:600}
 .sidebar-sub-item .dot{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+/* "Show all / Show less" toggle below the sidebar category list */
+.sidebar-show-more{background:none;border:none;width:100%;font-family:inherit;text-align:left;cursor:pointer;font-style:italic;padding-left:30px}
+.sidebar.collapsed .sidebar-show-more{display:none}
+
+/* Photo Gallery & Lightbox (Issues #92 & #46) */
+.photo-gallery-strip{display:grid;grid-template-columns:repeat(auto-fill,minmax(92px,1fr));gap:10px}
+.photo-gallery-thumb{aspect-ratio:1;border-radius:8px;overflow:hidden;border:1px solid var(--border);cursor:pointer;background:var(--bg-input);transition:transform var(--transition),border-color var(--transition)}
+.photo-gallery-thumb:hover{transform:translateY(-2px);border-color:var(--accent-cyan)}
+.photo-gallery-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.lightbox-overlay{position:fixed;inset:0;z-index:9999;background:rgba(5,8,16,0.9);backdrop-filter:blur(6px);display:flex;align-items:center;justify-content:center;padding:24px}
+.lightbox-dialog{max-width:94vw;max-height:94vh;display:flex;flex-direction:column;gap:12px}
+.lightbox-header{display:flex;align-items:center;justify-content:space-between;color:#f8fafc;font-size:0.9rem;font-weight:600;gap:16px}
+.lightbox-close{background:none;border:none;color:#f8fafc;font-size:1.75rem;line-height:1;cursor:pointer;padding:0 6px}
+.lightbox-media{position:relative;display:flex;align-items:center;justify-content:center}
+.lightbox-img{max-width:88vw;max-height:82vh;border-radius:8px;object-fit:contain;box-shadow:0 20px 50px rgba(0,0,0,0.6)}
+.lightbox-nav{position:absolute;top:50%;transform:translateY(-50%);background:rgba(15,23,42,0.75);color:#fff;border:1px solid rgba(255,255,255,0.2);width:40px;height:40px;border-radius:50%;font-size:1.5rem;cursor:pointer;display:flex;align-items:center;justify-content:center}
+.lightbox-prev{left:12px}
+.lightbox-next{right:12px}
+
+/* Kit Checklist & Part Progress */
+.part-progress-pill{font-size:0.68rem;font-weight:600;padding:2px 7px;border-radius:999px;background:rgba(16,185,129,0.14);color:#10b981;border:1px solid rgba(16,185,129,0.3)}
+.part-status-btn{font-size:0.68rem;padding:2px 7px;border-radius:4px;border:1px solid var(--border);background:var(--bg-input);color:var(--text-secondary);cursor:pointer}
+.part-status-btn.status-printed{background:rgba(16,185,129,0.15);color:#10b981;border-color:rgba(16,185,129,0.35)}
+.part-status-btn.status-failed{background:rgba(239,68,68,0.15);color:#ef4444;border-color:rgba(239,68,68,0.35)}
 
 /* Sidebar Footer & 3D Printers */
 .sidebar-footer{border-top:1px solid var(--border);padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--bg-secondary);flex-shrink:0}

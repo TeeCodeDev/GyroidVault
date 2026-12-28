@@ -2,7 +2,8 @@ const initSqlJs = require('sql.js');
 const path = require('path');
 const fs = require('fs');
 
-const { DATA_DIR, DB_PATH, UPLOADS_DIR } = require('./config');
+const { DATA_DIR, DB_PATH, UPLOADS_DIR, DB_DEBOUNCE_MS, DB_AUTOSAVE_INTERVAL_MS } = require('./config');
+const logger = require('./utils/logger');
 
 // Ensure directories exist
 if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -16,15 +17,17 @@ let isSaving = false;
 
 function saveDb(sync = false) {
   if (!db) return;
-  
+  const tmpPath = `${DB_PATH}.tmp`;
+
   if (sync) {
     try {
       const data = db.export();
       db.run('PRAGMA foreign_keys = ON');
-      fs.writeFileSync(DB_PATH, Buffer.from(data));
-      console.log('✓ Database written synchronously (shutdown).');
+      fs.writeFileSync(tmpPath, Buffer.from(data));
+      fs.renameSync(tmpPath, DB_PATH);
+      logger.info('Database', 'Database written atomically (sync/shutdown).');
     } catch (err) {
-      console.error('CRITICAL: Failed to write database during shutdown:', err);
+      logger.error('Database', 'CRITICAL: Failed to write database synchronously:', err);
     }
     return;
   }
@@ -40,26 +43,20 @@ function saveDb(sync = false) {
     try {
       const data = db.export();
       db.run('PRAGMA foreign_keys = ON');
-      fs.writeFile(DB_PATH, Buffer.from(data), (err) => {
-        isSaving = false;
-        if (err) console.error('CRITICAL: Failed to write database asynchronously:', err);
-      });
+      fs.promises.writeFile(tmpPath, Buffer.from(data))
+        .then(() => fs.promises.rename(tmpPath, DB_PATH))
+        .catch((err) => {
+          logger.error('Database', 'CRITICAL: Failed to write database atomically:', err);
+        })
+        .finally(() => {
+          isSaving = false;
+        });
     } catch (err) {
       isSaving = false;
-      console.error('CRITICAL: Failed to export database:', err);
+      logger.error('Database', 'CRITICAL: Failed to export database:', err);
     }
-  }, 1000); // 1-second debounce
+  }, DB_DEBOUNCE_MS);
 }
-
-// Graceful shutdown hooks to prevent corruption
-process.on('SIGINT', () => {
-  saveDb(true);
-  process.exit(0);
-});
-process.on('SIGTERM', () => {
-  saveDb(true);
-  process.exit(0);
-});
 
 async function initDatabase() {
   const SQL = await initSqlJs();
@@ -236,6 +233,20 @@ async function initDatabase() {
     )
   `);
 
+  db.run(`
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      name TEXT NOT NULL DEFAULT 'API Key',
+      jti TEXT NOT NULL UNIQUE,
+      expires_at DATETIME,
+      revoked_at DATETIME,
+      created_at DATETIME DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    )
+  `);
+  db.run('CREATE INDEX IF NOT EXISTS idx_api_keys_jti ON api_keys(jti)');
+
   // Migration: Ensure user_id columns exist
   try {
     const mCols = all("PRAGMA table_info(models)");
@@ -288,6 +299,17 @@ async function initDatabase() {
     }
     if (!fCols2.some(c => c.name === 'archive_entry_path')) {
       db.run('ALTER TABLE files ADD COLUMN archive_entry_path TEXT');
+    }
+    if (!fCols2.some(c => c.name === 'print_status')) {
+      db.run("ALTER TABLE files ADD COLUMN print_status TEXT DEFAULT 'pending'");
+    }
+
+    const prjCols2 = all("PRAGMA table_info(projects)");
+    if (!prjCols2.some(c => c.name === 'is_smart')) {
+      db.run('ALTER TABLE projects ADD COLUMN is_smart INTEGER DEFAULT 0');
+    }
+    if (!prjCols2.some(c => c.name === 'smart_query')) {
+      db.run('ALTER TABLE projects ADD COLUMN smart_query TEXT');
     }
 
     const mCols2 = all("PRAGMA table_info(models)");
@@ -362,11 +384,19 @@ async function initDatabase() {
     db.run("INSERT OR IGNORE INTO system_settings (key, value) VALUES ('scan_grouping_mode', 'folder')");
   }
 
-  saveDb();
-  console.log('✓ Database initialized');
+  db.run(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      id TEXT PRIMARY KEY,
+      applied_at DATETIME DEFAULT (datetime('now'))
+    )
+  `);
+  db.run("INSERT OR IGNORE INTO schema_migrations (id) VALUES ('2026_12_initial_schema')");
 
-  // Auto-save every 30 seconds
-  setInterval(saveDb, 30000);
+  saveDb();
+  logger.info('Database', 'Database initialized');
+
+  // Auto-save periodically (unref so it does not keep test/CLI processes alive)
+  setInterval(saveDb, DB_AUTOSAVE_INTERVAL_MS).unref();
 
   return db;
 }
