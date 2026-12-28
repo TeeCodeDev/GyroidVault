@@ -811,9 +811,9 @@ select option{background:var(--bg-card);color:var(--text-primary)}
 
 /* ─── Footer ────────────────────────────────────────────────────────────── */
 .app-footer{padding:14px 28px;border-top:1px solid var(--border);background:var(--bg-navbar);font-size:0.75rem;color:var(--text-muted);margin-top:auto}
-.footer-content{display:flex;align-items:center;justify-content:space-between;gap:16px;max-width:100%}
+.footer-content{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:16px;max-width:100%}
 .footer-left{display:inline-flex;align-items:center;gap:6px;font-weight:500;color:var(--text-secondary)}
-.footer-right{display:inline-flex;align-items:center;gap:18px}
+.footer-right{display:inline-flex;flex-wrap:wrap;align-items:center;gap:18px}
 .footer-link{display:inline-flex;align-items:center;gap:5px;color:var(--text-muted);text-decoration:none;font-weight:500;transition:color var(--transition);line-height:1}
 .footer-link:hover{color:var(--text-primary)}
 
