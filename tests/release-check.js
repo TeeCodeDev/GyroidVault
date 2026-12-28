@@ -226,6 +226,22 @@ async function runStaticAndUiChecks() {
     }
   });
 
+  await check('Buttons work for files and folders with an apostrophe in the name', () => {
+    const name = "Bob's box";
+    const url = `/library-files/${name}/part`;
+    const files = ['stl', 'gcode', 'video', 'image'].map((file_type, id) => ({ id, file_type, url, original_name: name }));
+    const html = [
+      UI.breadcrumbs(`${name}/parts`),
+      UI.folderTree([{ name, path: name }]),
+      UI.folderCard({ name, path: name, itemCount: 1, thumbnails: [] }),
+      UI.browseFileCard({ name, type: 'stl', size: 1, url, folderPath: name }),
+      UI.modelDetail({ ...mockModel, files }, true)
+    ].join('');
+    for (const [, code] of html.matchAll(/\son[a-z]+="([^"]*)"/g)) {
+      new vm.Script(`(() => { ${code.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&')} })`);
+    }
+  });
+
   await check('Every onclick / onchange / onsubmit App.* handler in HTML & components.js exists on App', () => {
     const htmlSources = [
       fs.readFileSync(path.join(ROOT_DIR, 'public/index.html'), 'utf8'),
