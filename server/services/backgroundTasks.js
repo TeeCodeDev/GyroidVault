@@ -3,10 +3,14 @@ const { all, get, run, saveDb } = require('../database');
 const { LIBRARY_PATH, SYNC_BATCH_SIZE, SYNC_INTERVAL_MS, DEFAULT_SYNC_INTERVAL_HOURS } = require('../config');
 const { logEvent } = require('../utils/modelHelpers');
 const logger = require('../utils/logger');
+const { warmMeshPreviews } = require('./meshPreview');
+
+const MESH_PREVIEW_INTERVAL_MS = 3600 * 1000;
 
 let syncInProgress = false;
 let syncIntervalId = null;
 let scanIntervalId = null;
+let meshPreviewIntervalId = null;
 
 async function checkBatch(files) {
   const results = await Promise.allSettled(
@@ -150,6 +154,9 @@ function startBackgroundServices() {
 
   // Scheduled scanner
   setupBackgroundScanner();
+
+  setTimeout(warmMeshPreviews, 30000);
+  meshPreviewIntervalId = setInterval(warmMeshPreviews, MESH_PREVIEW_INTERVAL_MS);
 }
 
 /**
@@ -158,6 +165,7 @@ function startBackgroundServices() {
 function stopBackgroundServices() {
   if (syncIntervalId) clearInterval(syncIntervalId);
   if (scanIntervalId) clearInterval(scanIntervalId);
+  if (meshPreviewIntervalId) clearInterval(meshPreviewIntervalId);
 }
 
 module.exports = {

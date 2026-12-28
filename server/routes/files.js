@@ -11,7 +11,8 @@ const { upload, getFileType } = require('../middleware/upload');
 const { validateExternalUrl } = require('../middleware/security');
 const { getMimeType } = require('../utils/fileTypes');
 const { getSettingBool } = require('../utils/modelHelpers');
-const { checkFileAccess, readArchiveFileBuffer, resolvePhysicalFilePath } = require('../services/fileAccessService');
+const { checkFileAccess, resolveArchivePath, readArchiveFileBuffer, resolvePhysicalFilePath } = require('../services/fileAccessService');
+const { sendPreview } = require('../services/meshPreview');
 
 function withShareOrAuth(req, res, handler) {
   if (req.query.share || !getSettingBool('require_login_to_view')) {
@@ -23,13 +24,18 @@ function withShareOrAuth(req, res, handler) {
 // ─── GET /api/files/:id/stream ────────────────────────────────────────────────
 router.get('/:id/stream', (req, res) => {
   const shareSlug = req.query.share;
-  withShareOrAuth(req, res, () => {
+  withShareOrAuth(req, res, async () => {
     try {
       const file = get('SELECT * FROM files WHERE id=?', [Number(req.params.id)]);
       if (!file) return res.status(404).json({ error: 'File not found' });
 
       const access = checkFileAccess(file, shareSlug, req.user);
       if (!access.allowed) return res.status(access.status).json({ error: access.error });
+
+      if (req.query.preview === '1' && file.is_archive_entry && /\.gcode$/i.test(file.library_path)) {
+        const zipPath = resolveArchivePath(file);
+        if (zipPath && await sendPreview(req, res, file.library_path, fs.statSync(zipPath))) return;
+      }
 
       const archive = readArchiveFileBuffer(file);
       if (archive) {

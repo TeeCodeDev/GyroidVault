@@ -1,9 +1,16 @@
 /* ─── 3D STL Viewer ───────────────────────────────────────────────────── */
 const Viewer = {
+  meshPreviewUrl(url) {
+    if (!/(\.(stl|gcode)|\/stream)(\?|$)/i.test(url) || /[?&]preview=1\b/.test(url)) return url;
+    return url + (url.includes('?') ? '&' : '?') + 'preview=1';
+  },
+
   activeViewers: [],
 
-  cleanup() {
-    for (const v of this.activeViewers) {
+  cleanup(root) {
+    const closing = this.activeViewers.filter(v => !root || root.contains(v.container));
+    this.activeViewers = this.activeViewers.filter(v => !closing.includes(v));
+    for (const v of closing) {
       if (v.animId) cancelAnimationFrame(v.animId);
       if (v.renderer) { v.renderer.dispose(); }
       if (v.controls) v.controls.dispose();
@@ -11,7 +18,6 @@ const Viewer = {
       if (v.onKeyDown) window.removeEventListener('keydown', v.onKeyDown);
     }
     document.body.style.overflow = '';
-    this.activeViewers = [];
   },
 
   // STEP/STP is B-rep, not a mesh, so it has to be tessellated before three.js
@@ -100,127 +106,328 @@ const Viewer = {
     });
   },
 
+  gcodeRoles: [
+    [/support.*interface/i, 'contact', '#008000'],
+    [/support transition/i, 'support', '#004000'],
+    [/support/i, 'support', '#00ff00'],
+    [/tower/i, 'tower', '#b3e3ab'],
+    [/skirt|brim/i, 'brim', '#00876e'],
+    [/overhang/i, 'part', '#1f1fff'],
+    [/external|outer/i, 'part', '#ff7d38'],
+    [/ironing/i, 'part', '#ff8c69'],
+    [/top/i, 'part', '#f04040'],
+    [/bottom/i, 'part', '#665cc7'],
+    [/bridge/i, 'part', '#4d80ba'],
+    [/gap/i, 'part', '#ffffff'],
+    [/vertical shell/i, 'part', '#e6b3b3'],
+    [/perimeter|wall/i, 'part', '#ffe64d'],
+    [/solid|skin/i, 'part', '#9654cc'],
+    [/infill|fill/i, 'part', '#b03029'],
+    [/^/, 'part', '#5ed194']
+  ],
+
+  gcodeGroups: {
+    part: 'Parts',
+    support: 'Supports',
+    contact: 'Support contact layers',
+    tower: 'Prime tower',
+    brim: 'Brim and skirt'
+  },
+
+  decodeToolpath(buffer) {
+    const headLength = new DataView(buffer).getUint32(0, true);
+    const head = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 4, headLength)));
+    const n = head.count;
+    const start = 4 + headLength;
+    const deltas = [0, 1, 2].map(i => new Int16Array(buffer, start + 2 * n * i, n));
+    const [kind, width, height] = [6, 7, 8].map(i => new Uint8Array(buffer, start + n * i, n));
+    const points = new Uint16Array(Math.ceil(n / 2048) * 16384);
+    const at = [0, 0, 0];
+    const max = [0, 0, 0];
+    for (let i = 0, o = 0; i < n; i++, o += 8) {
+      for (let k = 0; k < 3; k++) {
+        at[k] = (at[k] + deltas[k][i]) & 65535;
+        if (at[k] > max[k]) max[k] = at[k];
+        points[o + k] = at[k];
+      }
+      points[o + 3] = kind[i];
+      points[o + 4] = width[i];
+      points[o + 5] = height[i];
+    }
+    const min = new THREE.Vector3(...head.origin);
+    return { ...head, points, box: new THREE.Box3(min, new THREE.Vector3(...max).multiplyScalar(head.unit).add(min)) };
+  },
+
+  createGcode(container, fileUrl) {
+    container.style.position = 'relative';
+    container.innerHTML = `
+      <canvas style="width:100%;height:100%;display:block"></canvas>
+      <div class="viewer-overlay-top" style="align-items:flex-start">
+        <details class="viewer-pill gcode-legend" style="display:none;border-radius:8px;padding:8px 12px;overflow-y:auto"></details>
+        <div class="viewer-pill" style="margin-left:auto">
+          <button class="viewer-tool-btn gcode-fullscreen" title="Fullscreen">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+          </button>
+        </div>
+      </div>
+      <div class="gcode-controls-bar" style="position:absolute;bottom:12px;left:12px;right:12px;background:rgba(18,18,30,0.85);backdrop-filter:blur(8px);border:1px solid var(--border);border-radius:8px;padding:8px 14px;display:flex;align-items:center;gap:12px;color:#f1f5f9;z-index:10;font-size:0.85rem;box-shadow:0 4px 12px rgba(0,0,0,0.3);">
+        <span class="gcode-layer-label" style="font-weight:600;white-space:nowrap;min-width:110px;">Loading G-Code...</span>
+        <input type="range" class="gcode-layer-slider" min="1" max="1" value="1" disabled style="flex:1;min-width:0;cursor:pointer;accent-color:var(--accent-cyan);">
+        <span class="gcode-z-label" style="font-size:0.75rem;color:#cbd5e1;white-space:nowrap;"></span>
+      </div>
+    `;
+    const abort = new AbortController();
+    const viewer = { animId: null, container, renderer: { dispose: () => abort.abort() } };
+    this.activeViewers.push(viewer);
+
+    container.querySelector('.gcode-fullscreen').onclick = () => {
+      if (document.fullscreenElement) document.exitFullscreen();
+      else container.requestFullscreen();
+    };
+
+    viewer.ready = fetch(Viewer.meshPreviewUrl(fileUrl), { signal: abort.signal })
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        if (res.headers.get('Content-Type') !== 'application/x-toolpath') {
+          res.body.cancel();
+          throw new Error('no toolpath for this file');
+        }
+        return res.arrayBuffer();
+      })
+      .then(buffer => {
+        if (!abort.signal.aborted) this.showToolpath(container, viewer, this.decodeToolpath(buffer));
+      })
+      .catch(err => {
+        if (abort.signal.aborted) return;
+        console.error('GCode load error:', err);
+        container.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-muted);font-size:.85rem;flex-direction:column;gap:8px">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-yellow)"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+          <span>Could not load 3D G-Code preview</span>
+        </div>`;
+      });
+    return viewer;
+  },
+
+  showToolpath(container, viewer, path) {
+    const renderer = new THREE.WebGLRenderer({ canvas: container.querySelector('canvas'), antialias: true });
+    const scene = new THREE.Scene();
+    scene.background = new THREE.Color(0x4a4f5c);
+    const camera = new THREE.PerspectiveCamera(35, 1, 1, 5000);
+    camera.up.set(0, 0, 1);
+
+    const lines = path.kinds.map((k, i) => {
+      const [, group, color] = Viewer.gcodeRoles.find(([match]) => match.test(k.feature));
+      return { id: i + 1, group, color, name: k.feature || 'Extrusion', filament: path.filaments.find(f => f.tool === k.tool) };
+    });
+    const palette = [...Array(lines.length + 1)].map(() => new THREE.Vector4(0, 0, 0, 0));
+
+    const BLOCK = 1024;
+    const corners = [0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5];
+    const block = new THREE.BufferGeometry();
+    block.setIndex(Array.from({ length: BLOCK * 12 }, (_, i) => Math.floor(i / 12) * 6 + corners[i % 12]));
+    const points = new THREE.DataTexture(path.points, 4096, path.points.length / 16384, THREE.RGBAIntegerFormat, THREE.UnsignedShortType);
+    points.internalFormat = 'RGBA16UI';
+    points.needsUpdate = true;
+    const count = { value: 0 };
+    const material = new THREE.ShaderMaterial({
+      side: THREE.DoubleSide,
+      defines: { KINDS: palette.length, BLOCK },
+      uniforms: { points: { value: points }, count, origin: { value: path.box.min }, unit: { value: path.unit }, palette: { value: palette } },
+      vertexShader: `
+        uniform highp usampler2D points;
+        uniform int count;
+        uniform vec3 origin;
+        uniform float unit;
+        uniform vec4 palette[KINDS];
+        varying vec3 vColor;
+        varying vec3 vNormal;
+        uvec4 texel(int i) { return texelFetch(points, ivec2(i & 4095, i >> 12), 0); }
+        void main() {
+          int i = gl_InstanceID * BLOCK + gl_VertexID / 6;
+          vec2 corner = vec2(gl_VertexID % 6 & 1, (gl_VertexID % 6 >> 1) - 1);
+          uvec4 to = texel(2 * i + 2);
+          vec4 color = i < count ? palette[to.w] : vec4(0.0);
+          if (color.a == 0.0) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+          vec3 a = origin + vec3(texel(2 * i).xyz) * unit;
+          vec3 b = origin + vec3(to.xyz) * unit;
+          vec2 bead = vec2(texel(2 * i + 3).xy) * 0.01;
+          vec3 toCamera = cameraPosition - (a + b) * 0.5;
+          vec2 along = b.xy - a.xy;
+          along = along == vec2(0.0) ? vec2(1.0, 0.0) : normalize(along);
+          vec3 side = vec3(-along.y, along.x, 0.0) * (dot(vec2(-along.y, along.x), toCamera.xy) < 0.0 ? -1.0 : 1.0);
+          float up = toCamera.z < 0.0 ? -1.0 : 1.0;
+          float across = corner.y < -0.5 ? -1.0 : 1.0;
+          float level = corner.y > 0.5 ? -up : up;
+          vec3 p = mix(a, b, corner.x);
+          p.xy += along * (corner.x - 0.5) * bead.x * 0.7;
+          p.z -= bead.y * 0.5;
+          p += side * across * bead.x * 0.5 + vec3(0.0, 0.0, level * bead.y * 0.5);
+          vColor = color.rgb;
+          vNormal = (viewMatrix * vec4(side * across * 0.7 + vec3(0.0, 0.0, level), 0.0)).xyz;
+          gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
+        }`,
+      fragmentShader: `
+        varying vec3 vColor;
+        varying vec3 vNormal;
+        void main() {
+          vec3 n = normalize(vNormal);
+          float diffuse = max(dot(n, normalize(vec3(-0.45, 0.75, 0.6))), 0.0);
+          float shine = pow(max(dot(n, normalize(vec3(-0.25, 0.4, 0.9))), 0.0), 24.0);
+          gl_FragColor = vec4(vColor * (0.25 + 0.55 * diffuse + 0.4 * max(n.z, 0.0)) + 0.12 * shine, 1.0);
+        }`
+    });
+    const mesh = new THREE.InstancedMesh(block, material, Math.ceil(path.count / BLOCK));
+    mesh.frustumCulled = false;
+    scene.add(mesh);
+
+    const [x0, y0, x1, y1] = path.bed || [0, 0, 256, 256];
+    const plate = new THREE.Mesh(new THREE.PlaneGeometry(x1 - x0, y1 - y0), new THREE.MeshBasicMaterial({ color: 0x5b6170 }));
+    plate.position.set((x0 + x1) / 2, (y0 + y1) / 2, -0.1);
+    scene.add(plate);
+    const grid = [];
+    for (let x = x0; x <= x1; x += 10) grid.push(x, y0, 0, x, y1, 0);
+    for (let y = y0; y <= y1; y += 10) grid.push(x0, y, 0, x1, y, 0);
+    const gridGeometry = new THREE.BufferGeometry();
+    gridGeometry.setAttribute('position', new THREE.Float32BufferAttribute(grid, 3));
+    scene.add(new THREE.LineSegments(gridGeometry, new THREE.LineBasicMaterial({ color: 0x747b8c })));
+
+    const controls = new THREE.OrbitControls(camera, renderer.domElement);
+    const ball = path.box.getBoundingSphere(new THREE.Sphere());
+    controls.target.copy(ball.center);
+    const distance = 1.05 * ball.radius / Math.sin(camera.fov * Math.PI / 360) / Math.min(1, container.clientWidth / container.clientHeight);
+    camera.position.set(-0.45, -1, 0.75).setLength(distance).add(ball.center);
+    controls.update();
+
+    let sized = false;
+    const render = () => {
+      if (viewer.animId) return;
+      viewer.animId = requestAnimationFrame(() => {
+        viewer.animId = null;
+        if (sized) renderer.render(scene, camera);
+      });
+    };
+    controls.addEventListener('change', render);
+    const legend = container.querySelector('.gcode-legend');
+    const resizeObserver = new ResizeObserver(() => {
+      const { clientWidth: w, clientHeight: h } = container;
+      if (!w || !h) return;
+      legend.style.maxHeight = `${h - 90}px`;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setPixelRatio(Math.max(1, Math.min(2, Math.sqrt(8e6 / (w * h)))));
+      renderer.setSize(w, h, false);
+      renderer.render(scene, camera);
+      sized = true;
+    });
+    resizeObserver.observe(container);
+
+    const label = container.querySelector('.gcode-layer-label');
+    const slider = container.querySelector('.gcode-layer-slider');
+    const zLabel = container.querySelector('.gcode-z-label');
+    slider.max = path.layers.length;
+    slider.value = slider.max;
+    slider.disabled = false;
+    slider.oninput = () => {
+      const [z, end] = path.layers[slider.value - 1];
+      count.value = end - 1;
+      mesh.count = Math.ceil(count.value / BLOCK);
+      label.textContent = `Layer ${slider.value} / ${path.layers.length}`;
+      zLabel.textContent = `Z: ${z.toFixed(2)} mm`;
+      render();
+    };
+    slider.oninput();
+
+    this.gcodeLegend(legend, path, lines, palette, render);
+    Object.assign(viewer, { controls, resizeObserver, scene, camera });
+    viewer.renderer = {
+      dispose: () => {
+        block.dispose();
+        points.dispose();
+        renderer.dispose();
+        renderer.forceContextLoss();
+      }
+    };
+  },
+
+  gcodeLegend(legend, path, lines, palette, render) {
+    const hidden = new Set();
+    let mode = 'filament';
+    const shade = (line) => {
+      const color = new THREE.Color(line.filament.color || '#00ccee');
+      const dark = color.getHSL({}).l < 0.5;
+      if (dark) color.lerp(new THREE.Color(0xffffff), 0.2);
+      const printsParts = lines.some(l => l.filament === line.filament && l.group === 'part');
+      const mix = printsParts ? { support: 0.5, contact: 0.3, brim: 0.5 }[line.group] || 0 : 0;
+      return '#' + color.lerp(new THREE.Color(dark ? 0xffffff : 0x000000), mix).getHexString();
+    };
+    const colorOf = line => mode === 'filament' ? shade(line) : line.color;
+    const rowsOf = (list, nameOf) => {
+      const rows = new Map();
+      for (const line of list) {
+        const name = nameOf(line);
+        if (!rows.has(name)) rows.set(name, { name, color: colorOf(line), ids: [] });
+        rows.get(name).ids.push(line.id);
+      }
+      return [...rows.values()].map(r => `
+        <label style="display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer;font-weight:500;white-space:nowrap">
+          <input type="checkbox" data-ids="${r.ids}" ${r.ids.some(id => !hidden.has(id)) ? 'checked' : ''} style="accent-color:var(--accent-cyan);margin:0">
+          <span style="width:14px;height:14px;border-radius:3px;border:1px solid rgba(255,255,255,0.45);background:${r.color}"></span>
+          ${UI.escapeHtml(r.name)}
+        </label>`).join('');
+    };
+    const order = Object.keys(Viewer.gcodeGroups);
+    const sorted = [...lines].sort((a, b) => order.indexOf(a.group) - order.indexOf(b.group));
+
+    const paint = () => {
+      for (const line of lines) {
+        const c = new THREE.Color(colorOf(line));
+        palette[line.id].set(c.r, c.g, c.b, hidden.has(line.id) ? 0 : 1);
+      }
+      render();
+    };
+    const draw = () => {
+      const total = path.filaments.reduce((sum, f) => sum + (f.grams || 0), 0);
+      const rows = mode === 'filament'
+        ? path.filaments.map(f => `
+            <div style="display:flex;justify-content:space-between;gap:16px;margin-top:8px;font-weight:700;white-space:nowrap">
+              <span>${UI.escapeHtml(f.name)}</span><span style="color:#cbd5e1">${f.grams ? Math.round(f.grams) + ' g' : ''}</span>
+            </div>
+            ${rowsOf(sorted.filter(l => l.filament === f), l => Viewer.gcodeGroups[l.group])}`).join('')
+        : `<div style="margin-top:8px">${rowsOf(sorted, l => l.name)}</div>`;
+      legend.innerHTML = `
+        <summary style="cursor:pointer;font-weight:600">${UI.escapeHtml([path.time, total ? Math.round(total) + ' g' : ''].filter(Boolean).join(' · ') || 'Legend')}</summary>
+        <div style="display:flex;gap:4px;margin-top:8px">
+          <button class="viewer-tool-btn ${mode === 'filament' ? 'active' : ''}" data-mode="filament">Filament</button>
+          <button class="viewer-tool-btn ${mode === 'type' ? 'active' : ''}" data-mode="type">Line type</button>
+        </div>
+        ${rows}`;
+      paint();
+    };
+    legend.onclick = (e) => {
+      const button = e.target.closest('[data-mode]');
+      if (!button) return;
+      mode = button.dataset.mode;
+      draw();
+    };
+    legend.onchange = (e) => {
+      for (const id of e.target.dataset.ids.split(',').map(Number)) {
+        if (e.target.checked) hidden.delete(id); else hidden.add(id);
+      }
+      paint();
+    };
+    legend.style.display = 'block';
+    legend.open = legend.parentElement.clientWidth > 600;
+    draw();
+  },
+
   create(containerId, fileUrl, fileType = null, meta = {}) {
     const container = document.getElementById(containerId);
     if (!container || typeof THREE === 'undefined') return;
     const is3MF = fileType === '3mf' || (!fileType && fileUrl.toLowerCase().includes('.3mf'));
     const isGcode = fileType === 'gcode' || fileType === 'bgcode' || (!fileType && (fileUrl.toLowerCase().includes('.gcode') || fileUrl.toLowerCase().includes('.bgcode')));
     console.log('[Viewer] Create:', { fileUrl, fileType, is3MF, isGcode });
-    
-    if (isGcode && typeof GCodePreview !== 'undefined') {
-      container.style.position = 'relative';
-      container.innerHTML = `
-        <canvas style="width:100%;height:100%;display:block;"></canvas>
-        <div class="gcode-controls-bar" style="position:absolute;bottom:12px;left:12px;right:12px;background:rgba(18,18,30,0.85);backdrop-filter:blur(8px);border:1px solid var(--border);border-radius:8px;padding:8px 14px;display:flex;align-items:center;gap:12px;color:var(--text-primary);z-index:10;font-size:0.85rem;box-shadow:0 4px 12px rgba(0,0,0,0.3);">
-          <span id="gcode-layer-label" style="font-weight:600;white-space:nowrap;min-width:110px;">Loading G-Code...</span>
-          <input type="range" id="gcode-layer-slider" min="1" max="1" value="1" disabled style="flex:1;cursor:pointer;accent-color:var(--accent-cyan);">
-          <span id="gcode-z-label" style="font-size:0.75rem;color:var(--text-muted);white-space:nowrap;">Z: -- mm</span>
-        </div>
-      `;
 
-      // Determine dynamic build volume grid based on printer model or metadata
-      let buildVol = { x: 250, y: 250, z: 250 };
-      if (meta && meta.printerModel) {
-        const pm = String(meta.printerModel).toLowerCase();
-        if (pm.includes('bambu') || pm.includes('x1') || pm.includes('p1') || pm.includes('a1')) buildVol = { x: 256, y: 256, z: 256 };
-        else if (pm.includes('prusa mk') || pm.includes('mk3') || pm.includes('mk4')) buildVol = { x: 250, y: 210, z: 220 };
-        else if (pm.includes('ender') || pm.includes('v2')) buildVol = { x: 220, y: 220, z: 250 };
-        else if (pm.includes('voron')) buildVol = { x: 300, y: 300, z: 300 };
-      }
-
-      // Determine top layer highlight color based on filament color if provided
-      let layerColor = 0x00d4ff;
-      if (meta && meta.filamentColor && /^#[0-9A-F]{6}$/i.test(meta.filamentColor)) {
-        layerColor = new THREE.Color(meta.filamentColor).getHex();
-      }
-
-      const canvas = container.querySelector('canvas');
-      const preview = GCodePreview.init({
-        canvas: canvas,
-        topLayerColor: layerColor,
-        lastSegmentColor: new THREE.Color(0xffffff).getHex(),
-        buildVolume: buildVol,
-        initialCameraPosition: [0, 400, 450],
-        backgroundColor: 0x161625
-      });
-      
-      const viewer = { preview, isGcode: true, animId: null, renderer: { dispose: () => preview.dispose && preview.dispose() } };
-      this.activeViewers.push(viewer);
-      
-      const layerLabel = container.querySelector('#gcode-layer-label');
-      const layerSlider = container.querySelector('#gcode-layer-slider');
-      const zLabel = container.querySelector('#gcode-z-label');
-
-      // Load G-Code via fetch and process chunks
-      fetch(fileUrl)
-        .then(response => {
-          if (!response.body) throw new Error('ReadableStream not supported.');
-          return preview._readFromStream(response.body);
-        })
-        .then(() => {
-          console.log('G-Code loaded');
-          const layers = preview.layers || [];
-          const totalLayers = layers.length || 1;
-          
-          // Auto-center camera on model bounding box
-          if (preview.group && typeof THREE !== 'undefined') {
-            try {
-              const box = new THREE.Box3().setFromObject(preview.group);
-              if (!box.isEmpty()) {
-                const center = box.getCenter(new THREE.Vector3());
-                const size = box.getSize(new THREE.Vector3());
-                if (preview.controls) {
-                  preview.controls.target.copy(center);
-                  const maxDim = Math.max(size.x, size.y, size.z, 30);
-                  preview.camera.position.set(center.x, center.y + maxDim * 0.8, center.z + maxDim * 1.8);
-                  preview.controls.update();
-                }
-              }
-            } catch (e) { console.error('Auto-center camera error:', e); }
-          }
-
-          if (totalLayers > 1) {
-            layerSlider.max = totalLayers;
-            layerSlider.value = totalLayers;
-            layerSlider.disabled = false;
-            
-            const updateLayerUI = () => {
-              const val = parseInt(layerSlider.value, 10);
-              preview.endLayer = val;
-              preview.render();
-              
-              const currentLayer = layers[val - 1];
-              let currentZ = 0;
-              if (currentLayer) {
-                if (currentLayer.commands) {
-                  const cmdWithZ = currentLayer.commands.find(c => c.params && c.params.z !== undefined);
-                  if (cmdWithZ) currentZ = cmdWithZ.params.z;
-                }
-                if (currentZ === 0 && currentLayer.height) currentZ = currentLayer.height;
-              }
-              if (!currentZ && preview.parser && preview.parser.curZ) currentZ = preview.parser.curZ;
-
-              layerLabel.innerText = `Layer ${val} / ${totalLayers}`;
-              zLabel.innerText = currentZ ? `Z: ${(Number(currentZ)).toFixed(2)} mm` : '';
-            };
-
-            layerSlider.oninput = updateLayerUI;
-            updateLayerUI();
-          } else {
-            layerLabel.innerText = 'G-Code Preview';
-            zLabel.innerText = '';
-          }
-        })
-        .catch(err => {
-          console.error('GCode load error:', err);
-          container.innerHTML = `<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-muted);font-size:.85rem;flex-direction:column;gap:8px">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:var(--accent-yellow)"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
-            <span>Could not load 3D G-Code preview</span>
-          </div>`;
-        });
-        
-      return viewer;
-    }
+    if (isGcode) return this.createGcode(container, fileUrl);
 
     if (typeof fflate !== 'undefined') { 
       window.fflate = fflate; 
@@ -652,7 +859,7 @@ const Viewer = {
         const l = new lClass();
 
         l.load(
-          url,
+          is3D3MF ? url : Viewer.meshPreviewUrl(url),
           (object) => {
             const rawSize = new THREE.Vector3();
             if (is3D3MF) {
@@ -999,7 +1206,7 @@ const Viewer = {
     const initialLoad = renderPartSelection(activePartVal || 'all');
 
     // Animation loop
-    viewer = { renderer, controls, animId: null, resizeObserver: null, onKeyDown, ready: initialLoad };
+    viewer = { renderer, controls, container, animId: null, resizeObserver: null, onKeyDown, ready: initialLoad };
     window.addEventListener('error', (e) => {
       const msg = e.message || (e.error && e.error.message);
       if (msg && (msg.includes('signalUnknownCredential') || msg.includes('webauthnInterceptor'))) {
@@ -1089,7 +1296,7 @@ const Viewer = {
         const loaderClass = is3MF ? (THREE.ThreeMFLoader || THREE['3MFLoader'] || THREE.MFLoader) : THREE.STLLoader;
         if (!loaderClass) continue;
         const loader = new loaderClass();
-        const object = await new Promise((resolve, reject) => loader.load(url, resolve, undefined, reject));
+        const object = await new Promise((resolve, reject) => loader.load(is3MF ? url : Viewer.meshPreviewUrl(url), resolve, undefined, reject));
         
         // Remove previous objects
         while(scene.children.length > 0){ 

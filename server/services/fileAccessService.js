@@ -39,19 +39,27 @@ function checkFileAccess(file, shareSlug, user) {
 }
 
 /**
+ * Resolves the archive of a virtual entry (`zipPath::entryPath`) with strict path confinement.
+ */
+function resolveArchivePath(file) {
+  const zipPath = file.library_path.split('::')[0];
+  const confinedZip = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, zipPath));
+  return confinedZip && fs.existsSync(confinedZip) ? confinedZip : null;
+}
+
+/**
  * Extracts a virtual archive entry (`zipPath::entryPath`) with strict path confinement.
  */
 function readArchiveFileBuffer(file) {
   if (!file.is_archive_entry || !file.library_path || !file.library_path.includes('::')) {
     return null;
   }
-  const [zipPath, entryPath] = file.library_path.split('::');
-  const confinedZip = validatePathConfinement(LIBRARY_PATH, path.relative(LIBRARY_PATH, zipPath));
-  if (!confinedZip || !fs.existsSync(confinedZip)) {
+  const confinedZip = resolveArchivePath(file);
+  if (!confinedZip) {
     return { errorStatus: 404, error: 'Archive file not found' };
   }
   const zip = new AdmZip(confinedZip);
-  const entry = zip.getEntry(entryPath);
+  const entry = zip.getEntry(file.library_path.split('::')[1]);
   if (!entry) {
     return { errorStatus: 404, error: 'File not found in archive' };
   }
@@ -78,6 +86,7 @@ function resolvePhysicalFilePath(file) {
 
 module.exports = {
   checkFileAccess,
+  resolveArchivePath,
   readArchiveFileBuffer,
   resolvePhysicalFilePath
 };

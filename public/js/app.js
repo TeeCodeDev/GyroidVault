@@ -684,6 +684,7 @@ const App = {
     const modal = document.getElementById('modal');
     if (modal) {
       modal.className = 'modal';
+      if (typeof Viewer !== 'undefined') Viewer.cleanup(modal);
     }
     this.initialModalFormSnapshot = null;
   },
@@ -2420,7 +2421,7 @@ const App = {
 
       if (previewCadFile && typeof Viewer !== 'undefined') {
         const stlUrl = previewCadFile.url || '/uploads/'+previewCadFile.filename;
-        setTimeout(async () => {
+        this.viewerTimer = setTimeout(async () => {
           const v = Viewer.create(`stl-viewer-${model.id}`, stlUrl, previewCadFile.file_type, {
             modelId: model.id,
             activeFileId: previewCadFile.id,
@@ -2698,9 +2699,11 @@ const App = {
 
   closePreviewFileModal(e) {
     if (e && e.stopPropagation) e.stopPropagation();
-    if (typeof Viewer !== 'undefined') Viewer.cleanup();
     const el = document.getElementById('preview-modal-container');
-    if (el) el.remove();
+    if (el) {
+      if (typeof Viewer !== 'undefined') Viewer.cleanup(el);
+      el.remove();
+    }
     if (this.previewKeyHandler) {
       document.removeEventListener('keydown', this.previewKeyHandler);
       this.previewKeyHandler = null;
@@ -2709,6 +2712,7 @@ const App = {
 
   previewStl(modelId, url, fileType = null) {
     if (typeof Viewer === 'undefined') return;
+    clearTimeout(this.viewerTimer);
     Viewer.cleanup();
     const container = document.getElementById(`stl-viewer-${modelId}`);
     if (container) {
@@ -2717,7 +2721,9 @@ const App = {
       }
       container.innerHTML = '<div style="display:flex;align-items:center;justify-content:center;height:100%;color:var(--text-muted)">Loading...</div>';
       container.dataset.stlUrl = url;
-      setTimeout(() => {
+      container.style.scrollMargin = '66px';
+      container.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      this.viewerTimer = setTimeout(() => {
         Viewer.create(`stl-viewer-${modelId}`, url, fileType);
       }, 50);
     }

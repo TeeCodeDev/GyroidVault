@@ -352,6 +352,15 @@ async function runStaticAndUiChecks() {
     assert(viewerContent.includes("controls.autoRotate = false"), 'Expected autoRotate to be set to false on start in viewer.js (PR #89)');
   });
 
+  await check('Model detail has a viewer for the G-code preview buttons on models without an STL, 3MF or STEP file', () => {
+    const files = mockModel.files.filter(f => f.file_type === 'gcode');
+    for (const thumbnail_url of [null, '/uploads/thumb.png']) {
+      const html = UI.modelDetail({ ...mockModel, files, thumbnail_url }, true);
+      assert(html.includes('App.previewStl(1,'), 'Expected a G-code preview button');
+      assert(html.includes('id="stl-viewer-1"'), `Expected a viewer on the page with thumbnail ${thumbnail_url}`);
+    }
+  });
+
   await check('Card SVG quick actions, model detail collection badges & maintenance filters render correctly', async () => {
     // 1. UI.modelCard quick-actions and tooltips (Issue #82)
     const cardHtml = UI.modelCard(mockModel);
@@ -833,6 +842,7 @@ async function runE2ETests() {
       const zip = new AdmZip();
       zip.addFile('nested_part.stl', Buffer.from(stlContent, 'utf8'));
       zip.addFile('docs/readme.txt', Buffer.from('Archive info', 'utf8'));
+      zip.addFile('plates/nested_plate.gcode', Buffer.from('G1 X0 Y0 Z0.2\nG1 X10 Y0 E1\n', 'utf8'));
       const zipBuf = zip.toBuffer();
 
       const form = new FormData();
@@ -863,6 +873,14 @@ async function runE2ETests() {
       const zipInternalEntry = files.find(f => f.library_path && f.library_path.includes('::nested_part.stl'));
       assert(zipInternalEntry, 'Internal STL inside uploaded ZIP archive was not indexed');
       assert(zipInternalEntry.file_type === 'stl', `Expected internal zip file to be "stl", got ${zipInternalEntry.file_type}`);
+
+      const zipGcodeEntry = files.find(f => f.library_path && f.library_path.includes('::plates/nested_plate.gcode'));
+      assert(zipGcodeEntry, 'Internal G-code inside uploaded ZIP archive was not indexed');
+      const previewUrl = `${baseUrl}/api/files/${zipGcodeEntry.id}/stream?preview=1`;
+      const zipPreview = await fetch(previewUrl, { headers: { Cookie: adminSession.cookie } });
+      assert(zipPreview.headers.get('content-type') === 'application/x-toolpath', `Expected a toolpath for G-code inside a ZIP, got ${zipPreview.status} ${zipPreview.headers.get('content-type')}`);
+      const refusedPreview = await fetch(`${previewUrl}&share=invalid_slug_123`);
+      assert(refusedPreview.status === 403, `Expected 403 for a G-code preview with an invalid share token, got ${refusedPreview.status}`);
     });
 
     await check('Direct slicer file upload endpoint (/api/upload-slicer)', async () => {

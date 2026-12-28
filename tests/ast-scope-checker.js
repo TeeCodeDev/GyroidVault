@@ -22,7 +22,7 @@ const BROWSER_GLOBALS = new Set([
   'console', 'window', 'document', 'navigator', 'location', 'localStorage', 'sessionStorage',
   'fetch', 'FormData', 'URLSearchParams', 'URL', 'Blob', 'File', 'FileReader',
   'Image', 'Audio', 'CustomEvent', 'Event', 'EventTarget', 'MutationObserver',
-  'IntersectionObserver', 'ResizeObserver', 'alert', 'confirm', 'prompt', 'history',
+  'IntersectionObserver', 'ResizeObserver', 'AbortController', 'alert', 'confirm', 'prompt', 'history',
   'screen', 'performance', 'requestAnimationFrame', 'cancelAnimationFrame', 'getComputedStyle',
   'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'queueMicrotask',
   'DOMParser', 'XMLSerializer',
@@ -36,7 +36,7 @@ const BROWSER_GLOBALS = new Set([
   'Float32Array', 'Float64Array', 'ArrayBuffer', 'DataView', 'TextEncoder', 'TextDecoder',
   'XMLHttpRequest', 'WebSocket', 'Worker',
   // GyroidVault frontend globals
-  'API', 'UI', 'App', 'Viewer', 'Lightbox', 'marked', 'DOMPurify', 'lucide', 'THREE', 'OcctImportJs', 'bootstrap', 'GCodePreview', 'fflate'
+  'API', 'UI', 'App', 'Viewer', 'Lightbox', 'marked', 'DOMPurify', 'lucide', 'THREE', 'OcctImportJs', 'bootstrap', 'fflate'
 ]);
 
 class Scope {
